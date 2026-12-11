@@ -1,0 +1,24 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+dist/
+build/
+.venv/
+venv/
+
+# Local databases, logs & user config
+*.db
+*.sqlite3
+*.log
+.yt_download_archive.txt
+
+# Generated icon caches (rebuilt by install.sh)
+assets/icon-preview.png
+
+# IDEs & OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
