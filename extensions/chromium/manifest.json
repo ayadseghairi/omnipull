@@ -1,0 +1,38 @@
+{
+  "manifest_version": 3,
+  "name": "OmniPull — Download Companion",
+  "version": "1.0.0",
+  "description": "Send links and detected media streams to your local OmniPull queue.",
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAtZ7W9MAMs0M+WDYqfd3BQma7pz6FFPPpSsDQpcoTzEDF4zbQT2mE+l6kYwBumEEjBMC5+po964K6O5eqsafLhNGK/TKQlIo0przctrwbpGunKGAw32jXKosUZSOtm21l3Cr9GAexdvmDd4TmjXb4P3LGtK8gIsQ9i2s7NuHKthIe3kDCTzUPoV4sW2aKs6d8uaxFFzxGXCDj8ZOF0gR851FynLwcskbtg3Fv5ssTSMIPaE8DVo1QM2OhhyCDKYUl38KFbWPiu7qN38h+LOKCaykalIwBZcig8BaxY4J32go07iqFrXV/k2adr4X901SLw49/x5MKuyzGS9UN3Flj8QIDAQAB",
+  "permissions": ["storage", "contextMenus", "downloads", "nativeMessaging", "webRequest", "activeTab", "clipboardWrite"],
+  "host_permissions": ["http://*/*", "https://*/*"],
+  "content_scripts": [
+    {
+      "matches": ["http://*/*", "https://*/*"],
+      "js": ["content.js"],
+      "run_at": "document_idle",
+      "all_frames": true
+    }
+  ],
+  "web_accessible_resources": [
+    {
+      "resources": ["icons/icon-48.png"],
+      "matches": ["http://*/*", "https://*/*"]
+    }
+  ],
+  "icons": {
+    "16": "icons/icon-16.png",
+    "48": "icons/icon-48.png",
+    "128": "icons/icon-128.png"
+  },
+  "background": { "service_worker": "background.js" },
+  "action": {
+    "default_title": "OmniPull",
+    "default_popup": "popup.html",
+    "default_icon": {
+      "16": "icons/icon-16.png",
+      "48": "icons/icon-48.png",
+      "128": "icons/icon-128.png"
+    }
+  }
+}

@@ -1,0 +1,486 @@
+"""SQLite-backed queue with pausable transfers and resumable engine state."""
+
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import json
+import sqlite3
+import threading
+import time
+import uuid
+from pathlib import Path
+from typing import Any, Callable
+
+from .config import AppConfig, category_for, validate_download_url
+from .engines import (
+    ChunkedHTTPDownloader, DownloadControl, DownloadPaused,
+    EngineError, EngineRunner, safe_filename,
+)
+from .router import URLRouter
+
+ProgressCallback = Callable[[str, int, int, float], None]
+QueueChunkCallback = Callable[[str, int, str, int, int, float, bool], None]
+
+
+class QueueManager:
+    TRANSFER_COLUMNS = {
+        "format_profile": "TEXT NOT NULL DEFAULT ''",
+        "referer": "TEXT NOT NULL DEFAULT ''",
+        "size_bytes": "INTEGER NOT NULL DEFAULT 0",
+        "total_bytes": "INTEGER NOT NULL DEFAULT 0",
+        "bytes_received": "INTEGER NOT NULL DEFAULT 0",
+        "speed_bytes": "INTEGER NOT NULL DEFAULT 0",
+        "segment_count": "INTEGER NOT NULL DEFAULT 16",
+        "resume_supported": "INTEGER NOT NULL DEFAULT 0",
+        "etag": "TEXT",
+        "accept_ranges": "INTEGER NOT NULL DEFAULT 0",
+        "chunk_map": "TEXT NOT NULL DEFAULT '[]'",
+        "scheduled_at": "REAL",
+    }
+
+    def __init__(self, database: str | Path, config: AppConfig | None = None) -> None:
+        self.database = str(database)
+        self.config = config or AppConfig()
+        Path(self.database).parent.mkdir(parents=True, exist_ok=True)
+        self._controls: dict[str, DownloadControl] = {}
+        self._control_lock = threading.RLock()
+        self._initialize()
+        self.router = URLRouter()
+        self.engines = EngineRunner()
+        self.http = ChunkedHTTPDownloader(segments=self.config.max_segments)
+
+    def _connect(self) -> sqlite3.Connection:
+        connection = sqlite3.connect(self.database, timeout=30)
+        connection.row_factory = sqlite3.Row
+        connection.execute("PRAGMA foreign_keys = ON")
+        return connection
+
+    def _initialize(self) -> None:
+        with self._connect() as db:
+            db.execute("PRAGMA journal_mode = WAL")
+            db.execute(
+                """CREATE TABLE IF NOT EXISTS downloads (
+                    id TEXT PRIMARY KEY, url TEXT NOT NULL, title TEXT NOT NULL,
+                    filename TEXT, category TEXT NOT NULL, destination TEXT NOT NULL,
+                    engine TEXT NOT NULL, status TEXT NOT NULL, priority INTEGER NOT NULL DEFAULT 0,
+                    retries INTEGER NOT NULL DEFAULT 0, error TEXT,
+                    created_at REAL NOT NULL, updated_at REAL NOT NULL
+                )"""
+            )
+            columns = {row["name"] for row in db.execute("PRAGMA table_info(downloads)")}
+            for name, declaration in self.TRANSFER_COLUMNS.items():
+                if name not in columns:
+                    db.execute(f"ALTER TABLE downloads ADD COLUMN {name} {declaration}")
+            db.execute(
+                """CREATE TABLE IF NOT EXISTS seen_urls (
+                    url_hash TEXT PRIMARY KEY,
+                    url TEXT NOT NULL,
+                    action TEXT NOT NULL CHECK(action IN ('accepted','dismissed','completed')),
+                    updated_at REAL NOT NULL
+                )"""
+            )
+            db.execute("PRAGMA user_version = 3")
+
+    @staticmethod
+    def _url_hash(url: str) -> str:
+        return hashlib.sha256(url.strip().encode("utf-8")).hexdigest()
+
+    def has_seen_url(self, url: str) -> bool:
+        url_hash = self._url_hash(url)
+        with self._connect() as db:
+            return db.execute(
+                "SELECT 1 FROM seen_urls WHERE url_hash=?", (url_hash,)
+            ).fetchone() is not None
+
+    def mark_url_seen(self, url: str, action: str) -> None:
+        if action not in {"accepted", "dismissed", "completed"}:
+            raise ValueError("Seen URL action must be accepted, dismissed, or completed")
+        normalized_url = url.strip()
+        if not normalized_url:
+            raise ValueError("Seen URL cannot be empty")
+        with self._connect() as db:
+            db.execute(
+                """INSERT INTO seen_urls (url_hash,url,action,updated_at)
+                   VALUES (?,?,?,?)
+                   ON CONFLICT(url_hash) DO UPDATE SET
+                   url=excluded.url,action=excluded.action,updated_at=excluded.updated_at""",
+                (self._url_hash(normalized_url), normalized_url, action, time.time()),
+            )
+
+    def seen_url_action(self, url: str) -> str | None:
+        with self._connect() as db:
+            row = db.execute(
+                "SELECT action FROM seen_urls WHERE url_hash=?", (self._url_hash(url),)
+            ).fetchone()
+        return str(row["action"]) if row else None
+
+    def enqueue(
+        self,
+        url: str,
+        *,
+        title: str = "",
+        filename: str | None = None,
+        category: str | None = None,
+        destination: str | None = None,
+        engine: str = "auto",
+        priority: int = 0,
+        format_profile: str = "",
+        referer: str = "",
+        size_bytes: int = 0,
+        resume_supported: bool = False,
+        scheduled_at: float | None = None,
+    ) -> str:
+        url = validate_download_url(url)
+        file_name = safe_filename(filename or title or Path(url.split("?", 1)[0]).name or "download")
+        display_title = title.strip() or file_name
+        guessed_category = category or category_for(file_name, self.config.categories)
+        if guessed_category not in self.config.categories:
+            raise ValueError(f"Unknown category: {guessed_category}")
+        if size_bytes < 0:
+            raise ValueError("size_bytes cannot be negative")
+        if scheduled_at is not None and scheduled_at <= time.time():
+            raise ValueError("Scheduled start must be in the future")
+        identifier = str(uuid.uuid4())
+        timestamp = time.time()
+        route = self.router.route(url, engine=engine)
+        segment_count = max(1, min(32, self.config.max_segments))
+        initial_map = [
+            {"status": "pending", "received": 0, "total": 0, "speed": 0.0, "verified": False}
+            for _ in range(max(16, segment_count))
+        ]
+        with self._connect() as db:
+            db.execute(
+                """INSERT INTO downloads (
+                    id,url,title,filename,category,destination,engine,status,priority,
+                    created_at,updated_at,format_profile,referer,size_bytes,total_bytes,
+                    segment_count,resume_supported,chunk_map,scheduled_at
+                ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                (
+                    identifier, url, display_title, file_name, guessed_category,
+                    destination or str(Path(self.config.download_directory) / guessed_category),
+                    route.engine, "queued", priority, timestamp, timestamp,
+                    format_profile, referer, size_bytes, size_bytes, segment_count,
+                    int(resume_supported), json.dumps(initial_map), scheduled_at,
+                ),
+            )
+        return identifier
+
+    def import_urls(self, urls: list[str], **options: Any) -> list[str]:
+        identifiers = []
+        for url in urls:
+            if url.strip():
+                identifiers.append(self.enqueue(url.strip(), **options))
+        return identifiers
+
+    def list(self, status: str | None = None) -> list[dict[str, Any]]:
+        with self._connect() as db:
+            if status:
+                rows = db.execute(
+                    "SELECT * FROM downloads WHERE status=? ORDER BY priority DESC,created_at", (status,)
+                ).fetchall()
+            else:
+                rows = db.execute("SELECT * FROM downloads ORDER BY priority DESC,created_at").fetchall()
+        return [dict(row) for row in rows]
+
+    def recover_interrupted(self) -> int:
+        with self._connect() as db:
+            cursor = db.execute(
+                """UPDATE downloads SET status='queued',speed_bytes=0,updated_at=?
+                   WHERE status='downloading'""",
+                (time.time(),),
+            )
+            return cursor.rowcount
+
+    def _control(self, identifier: str) -> DownloadControl:
+        with self._control_lock:
+            return self._controls.setdefault(identifier, DownloadControl())
+
+    def set_status(self, identifier: str, status: str) -> None:
+        if status not in {"queued", "paused"}:
+            raise ValueError("Queue status must be queued or paused")
+        control = self._control(identifier)
+        if status == "paused":
+            control.pause()
+            allowed = "'queued','downloading','paused'"
+        else:
+            control.resume()
+            allowed = "'queued','paused'"
+        with self._connect() as db:
+            cursor = db.execute(
+                f"UPDATE downloads SET status=?,updated_at=? WHERE id=? AND status IN ({allowed})",
+                (status, time.time(), identifier),
+            )
+            if not cursor.rowcount:
+                raise KeyError(f"Download {identifier} is missing or cannot transition to {status}")
+
+    def set_scheduled(self, identifier: str, timestamp: float | None) -> None:
+        if timestamp is not None and timestamp <= time.time():
+            raise ValueError("Scheduled start must be in the future")
+        with self._connect() as db:
+            cursor = db.execute(
+                """UPDATE downloads SET scheduled_at=?,
+                   status=CASE WHEN status='paused' AND ? IS NOT NULL THEN 'queued' ELSE status END,
+                   updated_at=?
+                   WHERE id=? AND status IN ('queued','paused')""",
+                (timestamp, timestamp, time.time(), identifier),
+            )
+            if not cursor.rowcount:
+                raise KeyError(f"Download {identifier} is missing or currently downloading")
+        if timestamp is not None:
+            self._control(identifier).resume()
+
+    def reorder(self, identifier: str, priority: int) -> None:
+        with self._connect() as db:
+            cursor = db.execute(
+                "UPDATE downloads SET priority=?,updated_at=? WHERE id=?",
+                (priority, time.time(), identifier),
+            )
+            if not cursor.rowcount:
+                raise KeyError(f"No queued download with id {identifier}")
+
+    def retry(self, identifier: str) -> None:
+        self._control(identifier).resume()
+        with self._connect() as db:
+            cursor = db.execute(
+                "UPDATE downloads SET status='queued',error=NULL,updated_at=? WHERE id=? AND status='failed'",
+                (time.time(), identifier),
+            )
+            if not cursor.rowcount:
+                raise KeyError(f"No failed download with id {identifier}")
+
+    def remove(self, identifier: str) -> None:
+        with self._connect() as db:
+            cursor = db.execute(
+                "DELETE FROM downloads WHERE id=? AND status!='downloading'", (identifier,)
+            )
+            if not cursor.rowcount:
+                raise KeyError(f"Download {identifier} is missing or currently downloading")
+        with self._control_lock:
+            self._controls.pop(identifier, None)
+
+    def _persist_transfer_state(self, identifier: str, state: dict) -> None:
+        with self._connect() as db:
+            db.execute(
+                """UPDATE downloads SET
+                   total_bytes=?,size_bytes=?,bytes_received=?,speed_bytes=?,
+                   segment_count=?,resume_supported=?,etag=?,accept_ranges=?,chunk_map=?,updated_at=?
+                   WHERE id=?""",
+                (
+                    int(state.get("total_bytes", 0)),
+                    int(state.get("total_bytes", 0)),
+                    int(state.get("bytes_received", 0)),
+                    int(state.get("speed_bytes", 0)),
+                    int(state.get("segment_count", 1)),
+                    int(bool(state.get("resume_supported"))),
+                    state.get("etag") or None,
+                    int(bool(state.get("accept_ranges"))),
+                    json.dumps(state.get("chunk_map", []), separators=(",", ":")),
+                    time.time(),
+                    identifier,
+                ),
+            )
+
+    async def run_next(
+        self,
+        progress: ProgressCallback | None = None,
+        chunk_progress: QueueChunkCallback | None = None,
+        *,
+        scheduled_only: bool = False,
+    ) -> dict[str, Any] | None:
+        with self._connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            row = db.execute(
+                """SELECT * FROM downloads
+                   WHERE status='queued'
+                     AND ((scheduled_at IS NULL AND ?=0) OR scheduled_at<=?)
+                   ORDER BY priority DESC,created_at LIMIT 1""",
+                (int(scheduled_only), time.time()),
+            ).fetchone()
+            if row is None:
+                return None
+            task = dict(row)
+            db.execute(
+                "UPDATE downloads SET status='downloading',updated_at=? WHERE id=?",
+                (time.time(), task["id"]),
+            )
+
+        identifier = task["id"]
+        control = self._control(identifier)
+        state_lock = threading.Lock()
+        last_saved = [0.0]
+        last_statuses = [None]
+
+        def persist_state(state: dict) -> None:
+            chunk_map = state.get("chunk_map", [])
+            statuses = tuple(chunk.get("status") for chunk in chunk_map)
+            now = time.monotonic()
+            with state_lock:
+                if now - last_saved[0] < 0.6 and statuses == last_statuses[0]:
+                    return
+                last_saved[0] = now
+                last_statuses[0] = statuses
+            self._persist_transfer_state(identifier, state)
+
+        def report_progress(received: int, total: int, speed: float) -> None:
+            if progress:
+                progress(identifier, received, total, speed)
+            persist_state({
+                "bytes_received": received,
+                "total_bytes": total,
+                "speed_bytes": int(speed),
+                "segment_count": task.get("segment_count", self.config.max_segments),
+                "resume_supported": task.get("resume_supported", False),
+                "etag": task.get("etag", ""),
+                "accept_ranges": task.get("accept_ranges", False),
+                "chunk_map": _decode_chunk_map(task.get("chunk_map", "[]")),
+            })
+
+        chunks_lock = threading.Lock()
+        chunk_states = _decode_chunk_map(task.get("chunk_map", "[]"))
+
+        def report_chunk(
+            index: int, status: str, received: int, total: int, speed: float, verified: bool
+        ) -> None:
+            with chunks_lock:
+                while len(chunk_states) <= index:
+                    chunk_states.append(
+                        {"status": "pending", "received": 0, "total": 0, "speed": 0.0, "verified": False}
+                    )
+                chunk_states[index] = {
+                    "status": status, "received": received, "total": total,
+                    "speed": speed, "verified": verified,
+                }
+                snapshot = [dict(chunk) for chunk in chunk_states]
+            state = {
+                "chunk_map": snapshot,
+                "segment_count": len(snapshot),
+                "bytes_received": sum(int(chunk.get("received", 0)) for chunk in snapshot),
+                "total_bytes": sum(int(chunk.get("total", 0)) for chunk in snapshot),
+                "speed_bytes": int(sum(float(chunk.get("speed", 0)) for chunk in snapshot)),
+                "etag": task.get("etag", ""),
+                "accept_ranges": bool(task.get("accept_ranges", False)),
+                "resume_supported": bool(task.get("resume_supported", False)),
+            }
+            persist_state(state)
+            if chunk_progress:
+                chunk_progress(identifier, index, status, received, total, speed, verified)
+
+        try:
+            directory = Path(task["destination"])
+            route = self.router.route(task["url"])
+            engines_to_try = tuple(dict.fromkeys((task["engine"], route.engine, *route.fallbacks)))
+            result: Path | None = None
+            failures: list[str] = []
+            resume_state = {
+                "etag": task.get("etag"),
+                "accept_ranges": task.get("accept_ranges"),
+                "chunk_map": task.get("chunk_map"),
+            }
+            for candidate in engines_to_try:
+                try:
+                    if candidate == "builtin":
+                        result = await asyncio.to_thread(
+                            self.http.download,
+                            task["url"],
+                            directory,
+                            filename=task.get("filename") or task["title"],
+                            proxy=self.config.tor_proxy if self.config.use_tor else self.config.proxy,
+                            speed_limit=self.config.speed_limit_bytes,
+                            progress=report_progress,
+                            chunk_progress=report_chunk,
+                            state_callback=persist_state,
+                            resume_state=resume_state,
+                            control=control,
+                        )
+                    elif self.engines.available(candidate):
+                        result = await self.engines.download(
+                            candidate,
+                            task["url"],
+                            directory,
+                            filename=task.get("filename"),
+                            proxy=self.config.tor_proxy if self.config.use_tor else self.config.proxy,
+                            speed_limit=self.config.speed_limit_bytes,
+                            format_profile=task.get("format_profile", ""),
+                            control=control,
+                            progress=report_progress,
+                            chunk_progress=report_chunk,
+                        )
+                    else:
+                        failures.append(f"{candidate}: executable not installed")
+                        continue
+                    break
+                except DownloadPaused:
+                    raise
+                except (EngineError, OSError, ValueError) as exc:
+                    failures.append(f"{candidate}: {exc}")
+            if result is None:
+                raise EngineError("; ".join(failures))
+            filename = result.name if result.is_file() else task.get("filename")
+            size = result.stat().st_size if result.is_file() else task.get("total_bytes", 0)
+            with self._connect() as db:
+                db.execute(
+                    """UPDATE downloads SET status='completed',filename=?,total_bytes=?,
+                       size_bytes=?,bytes_received=?,speed_bytes=0,error=NULL,updated_at=? WHERE id=?""",
+                    (filename, size, size, size, time.time(), identifier),
+                )
+                db.execute(
+                    "UPDATE seen_urls SET action='completed',updated_at=? WHERE url_hash=?",
+                    (time.time(), self._url_hash(task["url"])),
+                )
+            with self._control_lock:
+                self._controls.pop(identifier, None)
+            return {**task, "status": "completed", "filename": filename}
+        except DownloadPaused:
+            with self._connect() as db:
+                row = db.execute("SELECT status FROM downloads WHERE id=?", (identifier,)).fetchone()
+                next_status = (
+                    "queued"
+                    if row and row["status"] == "queued" and not control.paused
+                    else "paused"
+                )
+                db.execute(
+                    "UPDATE downloads SET status=?,speed_bytes=0,updated_at=? WHERE id=?",
+                    (next_status, time.time(), identifier),
+                )
+            return {**task, "status": next_status}
+        except Exception as exc:
+            with self._connect() as db:
+                db.execute(
+                    "UPDATE downloads SET status='failed',retries=retries+1,error=?,speed_bytes=0,updated_at=? WHERE id=?",
+                    (str(exc), time.time(), identifier),
+                )
+            with self._control_lock:
+                self._controls.pop(identifier, None)
+            raise
+
+    async def run_queue(
+        self,
+        progress: ProgressCallback | None = None,
+        chunk_progress: QueueChunkCallback | None = None,
+        *,
+        scheduled_only: bool = False,
+    ) -> list[dict[str, Any]]:
+        completed = []
+        while True:
+            result = await self.run_next(
+                progress, chunk_progress, scheduled_only=scheduled_only
+            )
+            if result is None:
+                return completed
+            completed.append(result)
+
+    def export_queue(self, path: str | Path) -> None:
+        Path(path).write_text(json.dumps(self.list(), indent=2), encoding="utf-8")
+
+
+def _decode_chunk_map(value: str | list | None) -> list[dict]:
+    if isinstance(value, list):
+        return [dict(item) for item in value]
+    if not value:
+        return []
+    try:
+        decoded = json.loads(value)
+    except (TypeError, json.JSONDecodeError):
+        return []
+    return decoded if isinstance(decoded, list) else []

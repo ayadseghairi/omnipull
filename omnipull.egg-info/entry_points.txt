@@ -1,0 +1,4 @@
+[console_scripts]
+omnipull = omnipull.cli.main:main
+omnipull-gui = omnipull.gui.app:main
+omnipull-native-host = omnipull.core.native_host:main

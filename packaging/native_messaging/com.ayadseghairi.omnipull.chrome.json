@@ -1,0 +1,7 @@
+{
+  "name": "com.ayadseghairi.omnipull",
+  "description": "OmniPull browser-to-desktop download queue bridge",
+  "path": "/usr/local/bin/omnipull-native-host",
+  "type": "stdio",
+  "allowed_origins": ["chrome-extension://abfemncgkgieoafaedcgdjlgaalmaied/"]
+}

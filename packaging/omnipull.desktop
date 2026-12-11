@@ -1,0 +1,13 @@
+[Desktop Entry]
+Version=1.0
+Type=Application
+Name=OmniPull
+GenericName=Universal Download Manager
+Comment=All-in-One High-Speed Media, Torrent & Direct File Downloader
+Exec=/usr/local/bin/omnipull-gui %u
+Icon=omnipull
+Terminal=false
+Categories=Network;FileTransfer;AudioVideo;
+Keywords=download;youtube;torrent;aria2;spotify;video;music;
+StartupWMClass=omnipull
+MimeType=x-scheme-handler/magnet;application/x-bittorrent;
