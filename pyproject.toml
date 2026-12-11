@@ -22,7 +22,7 @@ classifiers = [
   "Programming Language :: Python :: 3.11",
   "Programming Language :: Python :: 3.12",
 ]
-dependencies = []
+dependencies = ["PySocks>=1.7"]
 
 [project.optional-dependencies]
 gui = ["PySide6>=6.6"]
@@ -31,6 +31,7 @@ terminal = ["rich>=13"]
 audio = ["mutagen>=1.47"]
 archive-7z = ["py7zr>=0.20"]
 test = ["pytest>=8"]
+browser-js = ["playwright>=1.45"]
 
 [project.scripts]
 omnipull = "omnipull.cli.main:main"

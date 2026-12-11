@@ -2,17 +2,13 @@
 
 from __future__ import annotations
 
+import http.client
 import json
 import logging
-import shutil
 import struct
-import subprocess
 import sys
-import tempfile
-import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from pathlib import Path
-from typing import Any, BinaryIO
+from typing import Any, BinaryIO, Callable
 from urllib.parse import urlsplit
 
 from .config import ConfigStore, config_directory, validate_download_url
@@ -28,7 +24,13 @@ class RPCServer(ThreadingHTTPServer):
     allow_reuse_address = True
 
 
-def create_handler(manager: QueueManager, token: str):
+def create_handler(
+    manager: QueueManager,
+    token: str,
+    *,
+    focus_callback: Callable[[], None] | None = None,
+    confirm_callback: Callable[[dict[str, Any]], None] | None = None,
+):
     class Handler(BaseHTTPRequestHandler):
         server_version = "OmniPullRPC/1.0"
 
@@ -100,7 +102,7 @@ def create_handler(manager: QueueManager, token: str):
             self._json(200, {"downloads": manager.list()})
 
         def do_OPTIONS(self) -> None:
-            if self.path != "/api/intercept":
+            if self.path not in {"/api/intercept", "/api/confirm"}:
                 self._json(404, {"error": "not found"})
                 return
             origin = self._extension_origin(preflight=True)
@@ -113,7 +115,26 @@ def create_handler(manager: QueueManager, token: str):
             self.end_headers()
 
         def do_POST(self) -> None:
-            if self.path == "/api/intercept":
+            if self.path == "/api/wake":
+                if not self._authorized():
+                    self._json(401, {"ok": False, "error": "authorization required"})
+                    return
+                if focus_callback is None:
+                    self._json(503, {"ok": False, "error": "GUI instance is unavailable"})
+                    return
+                focus_callback()
+                self._json(200, {"ok": True, "status": "focused"})
+                return
+            if self.path == "/api/confirm" and self._authorized():
+                if confirm_callback is None:
+                    self._json(
+                        503,
+                        {"ok": False, "error": "GUI instance is unavailable"},
+                    )
+                    return
+                self._handle_confirmation()
+                return
+            if self.path in {"/api/intercept", "/api/confirm"}:
                 self._intercept()
                 return
             if not self._authorized():
@@ -146,28 +167,41 @@ def create_handler(manager: QueueManager, token: str):
             if origin is None:
                 self._json(403, {"error": "unregistered extension origin"})
                 return
+            self._handle_confirmation(origin=origin)
+
+        def _handle_confirmation(self, *, origin: str | None = None) -> None:
             try:
                 size = int(self.headers.get("Content-Length", "0"))
                 if size < 1 or size > 65536:
                     raise ValueError("request body must be between 1 and 65536 bytes")
                 payload = json.loads(self.rfile.read(size))
-                allowed = {"url", "title", "referer", "size_bytes", "resumable"}
+                allowed = {
+                    "action", "url", "title", "referer", "page_url", "user_agent",
+                    "size_bytes", "resumable", "is_manifest", "detected_formats",
+                }
                 if not isinstance(payload, dict) or set(payload) - allowed:
                     raise ValueError("request contains unsupported fields")
                 payload["url"] = validate_download_url(str(payload.get("url", "")))
                 payload["title"] = str(payload.get("title", ""))[:512]
-                payload["referer"] = _referer_origin(str(payload.get("referer", "")))
+                payload["referer"] = _referer_url(
+                    str(payload.get("referer") or payload.get("page_url") or "")
+                )
+                payload["page_url"] = _referer_url(
+                    str(payload.get("page_url") or payload.get("referer") or "")
+                )
+                payload["user_agent"] = _safe_user_agent(str(payload.get("user_agent", "")))
                 payload["size_bytes"] = max(0, int(payload.get("size_bytes") or 0))
                 payload["resumable"] = bool(payload.get("resumable"))
-                response = _show_confirmation(payload)
-                data = json.dumps(response).encode("utf-8")
-                self.send_response(200)
-                self._cors_headers(origin)
-                self.send_header("Content-Type", "application/json; charset=utf-8")
-                self.send_header("Content-Length", str(len(data)))
-                self.send_header("Cache-Control", "no-store")
-                self.end_headers()
-                self.wfile.write(data)
+                payload["is_manifest"] = bool(payload.get("is_manifest"))
+                payload["detected_formats"] = payload.get("detected_formats", [])
+                if not isinstance(payload["detected_formats"], list):
+                    raise ValueError("detected_formats must be a list")
+                if confirm_callback is not None:
+                    confirm_callback(payload)
+                    response = {"ok": True, "status": "confirmation_opened"}
+                else:
+                    response = _show_confirmation(payload)
+                self._json(200, response, origin=origin)
             except (ValueError, json.JSONDecodeError) as exc:
                 self._json(400, {"error": str(exc)}, origin=origin)
             except Exception as exc:
@@ -221,67 +255,76 @@ def _write_message(message: dict[str, Any], output: BinaryIO | None = None) -> N
     stream.flush()
 
 
-def _referer_origin(value: str) -> str:
+def _referer_url(value: str) -> str:
     try:
         parsed = urlsplit(value)
         if parsed.scheme not in {"http", "https"} or not parsed.hostname:
             return ""
-        host = parsed.hostname
-        if parsed.port:
-            host = f"{host}:{parsed.port}"
-        return f"{parsed.scheme}://{host}"
+        if parsed.username or parsed.password:
+            return ""
+        return value[:4096]
     except ValueError:
         return ""
 
 
+def _safe_user_agent(value: str) -> str:
+    return "".join(character for character in value if character >= " " and character != "\x7f")[:1024]
+
+
 def _show_confirmation(message: dict[str, Any]) -> dict[str, Any]:
     url = validate_download_url(str(message.get("url", "")))
-    gui = Path(sys.argv[0]).resolve().with_name("omnipull-gui")
-    if not gui.is_file():
-        located = shutil.which("omnipull-gui")
-        if not located:
-            raise RuntimeError("The omnipull-gui executable is not available on this system")
-        gui = Path(located)
-    if not gui.is_file():
-        raise RuntimeError(f"OmniPull GUI executable does not exist: {gui}")
-
     title = str(message.get("title", ""))[:512]
-    referer = _referer_origin(str(message.get("referer", "")))
-    size_bytes = max(0, int(message.get("size_bytes") or 0))
-    with tempfile.TemporaryDirectory(prefix="omnipull-confirm-") as directory:
-        result_path = Path(directory) / "decision.json"
-        arguments = [
-            str(gui), "--confirm-url", url, "--confirm-title", title,
-            "--confirm-referer", referer, "--confirm-size", str(size_bytes),
-            "--confirm-result", str(result_path),
-        ]
-        if message.get("resumable"):
-            arguments.append("--confirm-resumable")
-        process = subprocess.Popen(
-            arguments,
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            start_new_session=True,
+    referer = _referer_url(str(message.get("referer") or message.get("page_url") or ""))
+    page_url = _referer_url(str(message.get("page_url") or referer))
+    user_agent = _safe_user_agent(str(message.get("user_agent", "")))
+    payload = {
+        "url": url,
+        "title": title,
+        "referer": referer,
+        "page_url": page_url,
+        "user_agent": user_agent,
+        "size_bytes": max(0, int(message.get("size_bytes") or 0)),
+        "resumable": bool(message.get("resumable")),
+        "is_manifest": bool(message.get("is_manifest")),
+        "detected_formats": message.get("detected_formats", []),
+    }
+    config = ConfigStore().load()
+    connection = http.client.HTTPConnection(
+        config.rpc_host, config.rpc_port, timeout=0.4
+    )
+    try:
+        connection.request(
+            "POST",
+            "/api/confirm",
+            body=json.dumps(payload).encode("utf-8"),
+            headers={
+                "Authorization": f"Bearer {config.rpc_token}",
+                "Content-Type": "application/json",
+            },
         )
-        deadline = time.monotonic() + 600
-        while time.monotonic() < deadline:
-            if result_path.is_file():
-                try:
-                    result = json.loads(result_path.read_text(encoding="utf-8"))
-                except (OSError, json.JSONDecodeError):
-                    time.sleep(0.1)
-                    continue
-                accepted = bool(result.get("accepted"))
-                return {
-                    "ok": True,
-                    "status": "confirmation_accepted" if accepted else "confirmation_cancelled",
-                    "action": result.get("action", "cancel"),
-                }
-            if process.poll() is not None:
-                raise RuntimeError("OmniPull confirmation window closed without a decision")
-            time.sleep(0.1)
-        raise TimeoutError("Timed out waiting for the OmniPull confirmation window")
+        response = connection.getresponse()
+        response_body = response.read()
+    except (OSError, http.client.HTTPException):
+        response_body = b""
+        response = None
+    finally:
+        connection.close()
+
+    if response is not None:
+        if response.status == 200:
+            result = json.loads(response_body)
+            if isinstance(result, dict):
+                return result
+            raise RuntimeError("Running OmniPull instance returned an invalid response")
+        return {
+            "ok": False,
+            "error": f"Running OmniPull instance returned HTTP {response.status}",
+        }
+
+    from .native_host import launch_confirmation_gui
+
+    launch_confirmation_gui(payload)
+    return {"ok": True, "status": "launched"}
 
 
 def native_host(*, protocol_output: BinaryIO | None = None) -> int:
@@ -292,7 +335,10 @@ def native_host(*, protocol_output: BinaryIO | None = None) -> int:
             message = _read_message()
             if message is None:
                 return 0
-            if set(message) - {"action", "url", "title", "referer", "size_bytes", "resumable"}:
+            if set(message) - {
+                "action", "url", "title", "referer", "page_url", "user_agent",
+                "size_bytes", "resumable", "is_manifest", "detected_formats",
+            }:
                 raise ValueError("Unsupported native messaging fields")
             action = message.get("action")
             if action == "queue":
@@ -307,7 +353,7 @@ def native_host(*, protocol_output: BinaryIO | None = None) -> int:
                     protocol_output,
                 )
                 continue
-            if action != "confirm":
+            if action not in {"confirm", "download"}:
                 raise ValueError("Unsupported native messaging action")
             _write_message(_show_confirmation(message), protocol_output)
         except Exception as exc:

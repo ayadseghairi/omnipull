@@ -11,11 +11,12 @@ import time
 import uuid
 from pathlib import Path
 from typing import Any, Callable
+from urllib.parse import urlsplit
 
 from .config import AppConfig, category_for, validate_download_url
 from .engines import (
     ChunkedHTTPDownloader, DownloadControl, DownloadPaused,
-    EngineError, EngineRunner, safe_filename,
+    EngineError, EngineRunner, safe_filename, validate_request_headers,
 )
 from .router import URLRouter
 
@@ -27,6 +28,8 @@ class QueueManager:
     TRANSFER_COLUMNS = {
         "format_profile": "TEXT NOT NULL DEFAULT ''",
         "referer": "TEXT NOT NULL DEFAULT ''",
+        "user_agent": "TEXT NOT NULL DEFAULT ''",
+        "is_manifest": "INTEGER NOT NULL DEFAULT 0",
         "size_bytes": "INTEGER NOT NULL DEFAULT 0",
         "total_bytes": "INTEGER NOT NULL DEFAULT 0",
         "bytes_received": "INTEGER NOT NULL DEFAULT 0",
@@ -37,6 +40,7 @@ class QueueManager:
         "accept_ranges": "INTEGER NOT NULL DEFAULT 0",
         "chunk_map": "TEXT NOT NULL DEFAULT '[]'",
         "scheduled_at": "REAL",
+        "headers_required": "INTEGER NOT NULL DEFAULT 0",
     }
 
     def __init__(self, database: str | Path, config: AppConfig | None = None) -> None:
@@ -45,6 +49,8 @@ class QueueManager:
         Path(self.database).parent.mkdir(parents=True, exist_ok=True)
         self._controls: dict[str, DownloadControl] = {}
         self._control_lock = threading.RLock()
+        self._request_headers: dict[str, dict[str, str]] = {}
+        self._headers_lock = threading.RLock()
         self._initialize()
         self.router = URLRouter()
         self.engines = EngineRunner()
@@ -80,7 +86,7 @@ class QueueManager:
                     updated_at REAL NOT NULL
                 )"""
             )
-            db.execute("PRAGMA user_version = 3")
+            db.execute("PRAGMA user_version = 5")
 
     @staticmethod
     def _url_hash(url: str) -> str:
@@ -127,11 +133,15 @@ class QueueManager:
         priority: int = 0,
         format_profile: str = "",
         referer: str = "",
+        user_agent: str = "",
+        is_manifest: bool = False,
         size_bytes: int = 0,
         resume_supported: bool = False,
         scheduled_at: float | None = None,
+        request_headers: dict[str, str] | None = None,
     ) -> str:
         url = validate_download_url(url)
+        safe_headers = validate_request_headers(request_headers)
         file_name = safe_filename(filename or title or Path(url.split("?", 1)[0]).name or "download")
         display_title = title.strip() or file_name
         guessed_category = category or category_for(file_name, self.config.categories)
@@ -143,7 +153,15 @@ class QueueManager:
             raise ValueError("Scheduled start must be in the future")
         identifier = str(uuid.uuid4())
         timestamp = time.time()
-        route = self.router.route(url, engine=engine)
+        route = self.router.route(url, engine=engine, is_manifest=is_manifest)
+        proxy_url = self.config.get_proxy_url()
+        if (
+            engine == "auto"
+            and proxy_url
+            and urlsplit(proxy_url).scheme.lower() == "socks5h"
+            and not (is_manifest or route.reason == "HLS or DASH manifest")
+        ):
+            route = self.router.route(url, engine="builtin")
         segment_count = max(1, min(32, self.config.max_segments))
         initial_map = [
             {"status": "pending", "received": 0, "total": 0, "speed": 0.0, "verified": False}
@@ -153,17 +171,21 @@ class QueueManager:
             db.execute(
                 """INSERT INTO downloads (
                     id,url,title,filename,category,destination,engine,status,priority,
-                    created_at,updated_at,format_profile,referer,size_bytes,total_bytes,
-                    segment_count,resume_supported,chunk_map,scheduled_at
-                ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                    created_at,updated_at,format_profile,referer,user_agent,is_manifest,size_bytes,total_bytes,
+                    segment_count,resume_supported,chunk_map,scheduled_at,headers_required
+                ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                 (
                     identifier, url, display_title, file_name, guessed_category,
                     destination or str(Path(self.config.download_directory) / guessed_category),
                     route.engine, "queued", priority, timestamp, timestamp,
-                    format_profile, referer, size_bytes, size_bytes, segment_count,
+                    format_profile, referer, user_agent[:1024], int(is_manifest), size_bytes, size_bytes, segment_count,
                     int(resume_supported), json.dumps(initial_map), scheduled_at,
+                    int(bool(safe_headers)),
                 ),
             )
+        if safe_headers:
+            with self._headers_lock:
+                self._request_headers[identifier] = safe_headers
         return identifier
 
     def import_urls(self, urls: list[str], **options: Any) -> list[str]:
@@ -249,6 +271,19 @@ class QueueManager:
             if not cursor.rowcount:
                 raise KeyError(f"No failed download with id {identifier}")
 
+    def update_completed_filename(self, identifier: str, filename: str) -> None:
+        normalized = safe_filename(filename)
+        if normalized != filename:
+            raise ValueError("Completed filename must be a plain file name")
+        with self._connect() as db:
+            cursor = db.execute(
+                """UPDATE downloads SET filename=?,updated_at=?
+                   WHERE id=? AND status='completed'""",
+                (normalized, time.time(), identifier),
+            )
+            if not cursor.rowcount:
+                raise KeyError(f"No completed download with id {identifier}")
+
     def remove(self, identifier: str) -> None:
         with self._connect() as db:
             cursor = db.execute(
@@ -258,6 +293,8 @@ class QueueManager:
                 raise KeyError(f"Download {identifier} is missing or currently downloading")
         with self._control_lock:
             self._controls.pop(identifier, None)
+        with self._headers_lock:
+            self._request_headers.pop(identifier, None)
 
     def _persist_transfer_state(self, identifier: str, state: dict) -> None:
         with self._connect() as db:
@@ -367,8 +404,27 @@ class QueueManager:
                 chunk_progress(identifier, index, status, received, total, speed, verified)
 
         try:
+            with self._headers_lock:
+                request_headers = dict(self._request_headers.get(identifier, {}))
+            if task.get("headers_required") and not request_headers:
+                raise EngineError(
+                    "Browser session headers are no longer available; rescan the page before retrying"
+                )
             directory = Path(task["destination"])
-            route = self.router.route(task["url"])
+            proxy_url = self.config.get_proxy_url()
+            masked_proxy_url = self.config.get_masked_proxy_url()
+            is_manifest = bool(task.get("is_manifest"))
+            default_route = self.router.route(
+                task["url"], is_manifest=is_manifest
+            )
+            if (
+                proxy_url
+                and urlsplit(proxy_url).scheme.lower() == "socks5h"
+                and default_route.reason != "HLS or DASH manifest"
+            ):
+                route = self.router.route(task["url"], engine="builtin")
+            else:
+                route = default_route
             engines_to_try = tuple(dict.fromkeys((task["engine"], route.engine, *route.fallbacks)))
             result: Path | None = None
             failures: list[str] = []
@@ -385,7 +441,8 @@ class QueueManager:
                             task["url"],
                             directory,
                             filename=task.get("filename") or task["title"],
-                            proxy=self.config.tor_proxy if self.config.use_tor else self.config.proxy,
+                            proxy=proxy_url,
+                            headers=request_headers,
                             speed_limit=self.config.speed_limit_bytes,
                             progress=report_progress,
                             chunk_progress=report_chunk,
@@ -399,9 +456,13 @@ class QueueManager:
                             task["url"],
                             directory,
                             filename=task.get("filename"),
-                            proxy=self.config.tor_proxy if self.config.use_tor else self.config.proxy,
+                            proxy=proxy_url,
                             speed_limit=self.config.speed_limit_bytes,
                             format_profile=task.get("format_profile", ""),
+                            referer=task.get("referer", ""),
+                            user_agent=task.get("user_agent", ""),
+                            headers=request_headers,
+                            is_manifest=bool(task.get("is_manifest")),
                             control=control,
                             progress=report_progress,
                             chunk_progress=report_chunk,
@@ -413,7 +474,10 @@ class QueueManager:
                 except DownloadPaused:
                     raise
                 except (EngineError, OSError, ValueError) as exc:
-                    failures.append(f"{candidate}: {exc}")
+                    message = str(exc)
+                    if proxy_url and masked_proxy_url:
+                        message = message.replace(proxy_url, masked_proxy_url)
+                    failures.append(f"{candidate}: {message}")
             if result is None:
                 raise EngineError("; ".join(failures))
             filename = result.name if result.is_file() else task.get("filename")
@@ -430,6 +494,8 @@ class QueueManager:
                 )
             with self._control_lock:
                 self._controls.pop(identifier, None)
+            with self._headers_lock:
+                self._request_headers.pop(identifier, None)
             return {**task, "status": "completed", "filename": filename}
         except DownloadPaused:
             with self._connect() as db:

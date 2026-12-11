@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import base64
 import hashlib
+import http.client
 import json
 import logging
 import os
@@ -16,8 +18,8 @@ import time
 from datetime import datetime
 from pathlib import Path
 
-from PySide6.QtCore import QDateTime, QThread, QTimer, Qt, Signal, QUrl, QPoint
-from PySide6.QtGui import QAction, QDesktopServices, QIcon
+from PySide6.QtCore import QDateTime, QThread, QTimer, Qt, Signal, QUrl, QPoint, QModelIndex
+from PySide6.QtGui import QAction, QDesktopServices, QIcon, QKeySequence
 from PySide6.QtWidgets import (
     QApplication, QDateTimeEdit, QDialog, QDialogButtonBox, QFrame, QHBoxLayout, QMenu,
     QInputDialog, QLabel, QLineEdit, QMainWindow, QMessageBox, QProgressBar,
@@ -28,6 +30,7 @@ from PySide6.QtWidgets import (
 
 from omnipull import __version__
 from omnipull.core.config import ConfigStore, validate_download_url
+from omnipull.core.engines import engine_executable, safe_filename
 from omnipull.core.i18n import I18nManager
 from omnipull.core.ipc_server import RPCServer, create_handler
 from omnipull.core.queue_manager import QueueManager
@@ -38,7 +41,8 @@ from omnipull.gui.icons import application_icon
 from omnipull.gui.theme import APP_STYLESHEET
 from omnipull.gui.tray import OmniPullTray
 from omnipull.gui.widgets import (
-    ConnectionThreadsTable, EngineStatusBadge, SpeedSparkline, toolbar_icon,
+    ChecksumDialog, ConnectionThreadsTable, EngineStatusBadge, SpeedSparkline,
+    stop_active_proxy_tests, toolbar_icon,
 )
 
 TABLE_HEADER_KEYS = (
@@ -149,7 +153,7 @@ class EmptyState(QFrame):
             ("gallery-dl", "gallery-dl"),
             ("streamlink", "Streamlink"),
         ):
-            badge = EngineStatusBadge(label, bool(shutil.which(executable)), i18n=i18n)
+            badge = EngineStatusBadge(label, bool(engine_executable(executable)), i18n=i18n)
             self.engine_badges.append(badge)
             engine_row.addWidget(badge)
         engine_row.addStretch(1)
@@ -168,6 +172,9 @@ class EmptyState(QFrame):
 
 
 class OmniPullWindow(QMainWindow):
+    rpc_wake_requested = Signal()
+    rpc_confirmation_requested = Signal(object)
+
     def __init__(
         self,
         *,
@@ -179,13 +186,24 @@ class OmniPullWindow(QMainWindow):
         self.store = ConfigStore()
         self.config = config or self.store.load()
         self.i18n = i18n or I18nManager(self.config.language)
+        self.rpc_wake_requested.connect(
+            self._wake_from_rpc, Qt.ConnectionType.QueuedConnection
+        )
+        self.rpc_confirmation_requested.connect(
+            self._confirm_from_rpc, Qt.ConnectionType.QueuedConnection
+        )
         self._command_buttons: dict[str, QToolButton] = {}
         self.manager = QueueManager(self.config.database_path, self.config)
         self.rpc_server = None
         try:
             self.rpc_server = RPCServer(
                 (self.config.rpc_host, self.config.rpc_port),
-                create_handler(self.manager, self.config.rpc_token),
+                create_handler(
+                    self.manager,
+                    self.config.rpc_token,
+                    focus_callback=self.rpc_wake_requested.emit,
+                    confirm_callback=self.rpc_confirmation_requested.emit,
+                ),
             )
             self.rpc_thread = threading.Thread(
                 target=self.rpc_server.serve_forever,
@@ -237,6 +255,16 @@ class OmniPullWindow(QMainWindow):
         self.clipboard.dataChanged.connect(self._clipboard_changed)
         self.retranslate_ui()
         self._schedule_next_wakeup()
+
+    def _wake_from_rpc(self) -> None:
+        self.showNormal()
+        self.raise_()
+        self.activateWindow()
+
+    def _confirm_from_rpc(self, request: object) -> None:
+        self._wake_from_rpc()
+        if isinstance(request, dict):
+            self.confirm_download(request)
 
     def _build_titlebar(self, parent_layout: QVBoxLayout) -> None:
         bar = QFrame()
@@ -307,6 +335,7 @@ class OmniPullWindow(QMainWindow):
         self._add_command(layout, "pause_all", "pause-all", self.pause_all)
         self._add_command(layout, "delete", "delete", self.delete_selected)
         self._add_command(layout, "batch_grabber", "batch", self.batch_grabber)
+        self._add_command(layout, "page_grabber", "search", self.page_grabber)
         self._add_command(layout, "youtube_search", "search", self.youtube_search)
         self._add_command(layout, "schedule", "schedule", self.schedule_download)
         self.clipboard_button = self._add_command(
@@ -342,6 +371,9 @@ class OmniPullWindow(QMainWindow):
         self.download_table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
         self.download_table.setSelectionMode(QTableWidget.SelectionMode.SingleSelection)
         self.download_table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
+        self.download_table.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.download_table.customContextMenuRequested.connect(self._show_download_context_menu)
+        self.download_table.itemDoubleClicked.connect(self._open_file_on_double_click)
         self.download_table.verticalHeader().hide()
         self.download_table.setShowGrid(False)
         self.download_table.itemSelectionChanged.connect(self._selection_changed)
@@ -445,9 +477,10 @@ class OmniPullWindow(QMainWindow):
             ("music", "category", "Music"),
             ("videos", "category", "Video"),
             ("software", "category", "Software"),
-            ("compressed", "extension", ".zip"),
+            ("compressed", "category", "Compressed"),
             ("documents", "category", "Documents"),
             ("torrents", "category", "Torrents"),
+            ("images", "category", "Images"),
             ("galleries", "engine", "gallery-dl"),
         )
         for label_key, kind, value in entries:
@@ -513,6 +546,7 @@ class OmniPullWindow(QMainWindow):
             status = item.get("status", "queued")
             if status == "downloading":
                 progress = QProgressBar()
+                progress.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
                 total = int(item.get("total_bytes", 0))
                 received = int(item.get("bytes_received", 0))
                 progress.setRange(0, 1000)
@@ -554,6 +588,274 @@ class OmniPullWindow(QMainWindow):
             return None
         item = self.download_table.item(rows[0].row(), 0)
         return item.data(Qt.ItemDataRole.UserRole) if item else None
+
+    def _selected_item(self) -> dict | None:
+        identifier = self._selected_id()
+        if not identifier:
+            return None
+        return next(
+            (entry for entry in self.manager.list() if entry["id"] == identifier),
+            None,
+        )
+
+    def _download_path(self, item: dict) -> Path | None:
+        filename = str(item.get("filename") or "")
+        destination = str(item.get("destination") or "")
+        if (
+            not filename
+            or not destination
+            or Path(filename).name != filename
+            or "\\" in filename
+        ):
+            return None
+        path = Path(destination) / filename
+        if path.is_file():
+            return path
+        if item.get("status") != "completed":
+            return path
+        try:
+            matches = [
+                candidate for candidate in Path(destination).iterdir()
+                if candidate.is_file()
+                and candidate.stem.casefold() == path.stem.casefold()
+            ]
+        except OSError:
+            return path
+        same_suffix = [
+            candidate for candidate in matches
+            if candidate.suffix.casefold() == path.suffix.casefold()
+        ]
+        recovered = (
+            same_suffix[0]
+            if len(same_suffix) == 1
+            else matches[0]
+            if len(matches) == 1
+            else None
+        )
+        if recovered:
+            try:
+                self.manager.update_completed_filename(
+                    str(item["id"]), recovered.name
+                )
+                item["filename"] = recovered.name
+            except (KeyError, ValueError):
+                logging.getLogger(__name__).debug(
+                    "Could not update recovered download filename", exc_info=True
+                )
+            return recovered
+        return path
+
+    def _show_download_context_menu(self, position: QPoint) -> None:
+        index = self.download_table.indexAt(position)
+        if not index.isValid():
+            return
+        self.download_table.setCurrentCell(index.row(), index.column())
+        self.download_table.selectRow(index.row())
+        item = self._selected_item()
+        if not item:
+            return
+        status = str(item.get("status") or "")
+        path = self._download_path(item)
+        file_available = bool(path and path.is_file())
+        menu = QMenu(self)
+        open_file = menu.addAction(self.i18n.t("context_menu.open_file"))
+        open_file.setShortcut(QKeySequence("Return"))
+        open_file.setEnabled(status == "completed" and file_available)
+        open_file.triggered.connect(self.open_selected_file)
+        open_folder = menu.addAction(self.i18n.t("context_menu.open_folder"))
+        open_folder.setEnabled(status == "completed" and file_available)
+        open_folder.triggered.connect(self.open_selected_folder)
+        menu.addSeparator()
+        resume = menu.addAction(self.i18n.t("context_menu.resume"))
+        resume.setEnabled(status in {"queued", "paused"})
+        resume.triggered.connect(self.resume_selected)
+        pause = menu.addAction(self.i18n.t("context_menu.pause"))
+        pause.setEnabled(status in {"queued", "downloading"})
+        pause.triggered.connect(self.pause_selected)
+        retry = menu.addAction(self.i18n.t("context_menu.retry"))
+        retry.setEnabled(status == "failed")
+        retry.triggered.connect(self.retry_selected)
+        menu.addSeparator()
+        copy_url = menu.addAction(self.i18n.t("context_menu.copy_url"))
+        copy_url.triggered.connect(
+            lambda: QApplication.clipboard().setText(str(item.get("url") or ""))
+        )
+        verify = menu.addAction(self.i18n.t("context_menu.verify_checksum"))
+        verify.setEnabled(status == "completed" and file_available)
+        verify.triggered.connect(self.verify_selected_checksum)
+        menu.addSeparator()
+        remove = menu.addAction(self.i18n.t("context_menu.remove"))
+        remove.setEnabled(status != "downloading")
+        remove.triggered.connect(self.delete_selected)
+        delete_file = menu.addAction(self.i18n.t("context_menu.delete_file"))
+        delete_file.setEnabled(status == "completed" and file_available)
+        delete_file.triggered.connect(self.delete_selected_file)
+        menu.exec(self.download_table.viewport().mapToGlobal(position))
+
+    def open_selected_file(self) -> None:
+        item = self._selected_item()
+        path = self._download_path(item) if item else None
+        if not item or item.get("status") != "completed" or not path or not path.is_file():
+            QMessageBox.warning(
+                self,
+                self.i18n.t("dialogs.errors.open_file_title"),
+                self.i18n.t("dialogs.errors.file_missing"),
+            )
+            return
+        if not QDesktopServices.openUrl(QUrl.fromLocalFile(str(path.resolve()))):
+            QMessageBox.warning(
+                self,
+                self.i18n.t("dialogs.errors.open_file_title"),
+                str(path),
+            )
+
+    def _open_file_on_double_click(
+        self, item_or_index: QTableWidgetItem | QModelIndex, _column: int = 0
+    ) -> None:
+        if isinstance(item_or_index, QModelIndex):
+            if not item_or_index.isValid():
+                return
+            row = item_or_index.row()
+        elif isinstance(item_or_index, QTableWidgetItem):
+            row = item_or_index.row()
+        else:
+            return
+        if row < 0 or row >= self.download_table.rowCount():
+            return
+        row_item = self.download_table.item(row, 0)
+        if not row_item:
+            return
+        identifier = row_item.data(Qt.ItemDataRole.UserRole)
+        selected = next(
+            (entry for entry in self.manager.list() if entry["id"] == identifier),
+            None,
+        )
+        if selected and selected.get("status") == "completed":
+            self.download_table.selectRow(row)
+            self.open_selected_file()
+
+    def open_selected_folder(self) -> None:
+        item = self._selected_item()
+        path = self._download_path(item) if item else None
+        if not path or not path.is_file():
+            QMessageBox.warning(
+                self,
+                self.i18n.t("dialogs.errors.folder_title"),
+                self.i18n.t("dialogs.errors.file_missing"),
+            )
+            return
+        uri = QUrl.fromLocalFile(str(path.resolve())).toString()
+        if sys.platform.startswith("linux") and self._show_file_in_manager(uri):
+            return
+        if not QDesktopServices.openUrl(QUrl.fromLocalFile(str(path.parent.resolve()))):
+            QMessageBox.warning(
+                self,
+                self.i18n.t("dialogs.errors.folder_title"),
+                str(path.parent),
+            )
+
+    @staticmethod
+    def _show_file_in_manager(uri: str) -> bool:
+        dbus_send = shutil.which("dbus-send")
+        if dbus_send:
+            try:
+                result = subprocess.run(
+                    [
+                        dbus_send, "--session",
+                        "--dest=org.freedesktop.FileManager1",
+                        "--type=method_call", "--print-reply",
+                        "/org/freedesktop/FileManager1",
+                        "org.freedesktop.FileManager1.ShowItems",
+                        f"array:string:{uri}", "string:",
+                    ],
+                    capture_output=True,
+                    text=True,
+                    timeout=5,
+                    check=False,
+                )
+                if result.returncode == 0:
+                    return True
+            except (OSError, subprocess.SubprocessError):
+                logging.getLogger(__name__).debug(
+                    "Could not reveal download through FileManager1", exc_info=True
+                )
+        gdbus = shutil.which("gdbus")
+        if gdbus:
+            try:
+                result = subprocess.run(
+                    [
+                        gdbus, "call", "--session",
+                        "--dest", "org.freedesktop.FileManager1",
+                        "--object-path", "/org/freedesktop/FileManager1",
+                        "--method", "org.freedesktop.FileManager1.ShowItems",
+                        f"[{json.dumps(uri)}]", "''",
+                    ],
+                    capture_output=True,
+                    text=True,
+                    timeout=5,
+                    check=False,
+                )
+                return result.returncode == 0
+            except (OSError, subprocess.SubprocessError):
+                logging.getLogger(__name__).debug(
+                    "Could not reveal download through gdbus", exc_info=True
+                )
+        return False
+
+    def verify_selected_checksum(self) -> None:
+        item = self._selected_item()
+        path = self._download_path(item) if item else None
+        if not path or not path.is_file():
+            QMessageBox.warning(
+                self,
+                self.i18n.t("dialogs.errors.checksum_title"),
+                self.i18n.t("dialogs.errors.file_missing"),
+            )
+            return
+        try:
+            ChecksumDialog(str(path), self, self.i18n).exec()
+        except (OSError, ValueError) as exc:
+            QMessageBox.warning(
+                self,
+                self.i18n.t("dialogs.errors.checksum_title"),
+                str(exc),
+            )
+
+    def delete_selected_file(self) -> None:
+        item = self._selected_item()
+        path = self._download_path(item) if item else None
+        if not item or not path or item.get("status") != "completed" or not path.is_file():
+            QMessageBox.warning(
+                self,
+                self.i18n.t("dialogs.errors.delete_title"),
+                self.i18n.t("dialogs.errors.file_missing"),
+            )
+            return
+        confirmation = QMessageBox(
+            QMessageBox.Icon.Warning,
+            self.i18n.t("context_menu.delete_file"),
+            self.i18n.t("dialogs.confirm.delete_file", filename=path.name),
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            self,
+        )
+        confirmation.button(QMessageBox.StandardButton.Yes).setText(
+            self.i18n.t("common.yes")
+        )
+        confirmation.button(QMessageBox.StandardButton.No).setText(
+            self.i18n.t("common.no")
+        )
+        if confirmation.exec() != QMessageBox.StandardButton.Yes:
+            return
+        try:
+            path.unlink()
+            self.manager.remove(str(item["id"]))
+            self.refresh()
+        except (OSError, KeyError) as exc:
+            QMessageBox.warning(
+                self,
+                self.i18n.t("dialogs.errors.delete_title"),
+                str(exc),
+            )
 
     def _selection_changed(self) -> None:
         identifier = self._selected_id()
@@ -647,6 +949,19 @@ class OmniPullWindow(QMainWindow):
         self._selected_and_status("queued")
         self.start_queue()
 
+    def retry_selected(self) -> None:
+        item = self._selected_item()
+        if not item or item.get("status") != "failed":
+            return
+        try:
+            self.manager.retry(str(item["id"]))
+            self.refresh()
+            self.start_queue()
+        except KeyError as exc:
+            QMessageBox.warning(
+                self, self.i18n.t("dialogs.errors.queue_action_title"), str(exc)
+            )
+
     def pause_selected(self) -> None:
         self._selected_and_status("paused")
 
@@ -715,11 +1030,17 @@ class OmniPullWindow(QMainWindow):
     def confirm_download(self, request: dict, scheduled_at: float | None = None) -> str | None:
         try:
             url = validate_download_url(str(request.get("url", "")))
-            route = self.router.route(url)
+            route = self.router.route(url, is_manifest=bool(request.get("is_manifest")))
         except ValueError as exc:
             QMessageBox.warning(self, self.i18n.t("dialogs.errors.invalid_url_title"), str(exc))
             return None
-        request = {**request, "url": url, "engine": request.get("engine") or route.engine}
+        is_manifest = bool(request.get("is_manifest")) or route.reason == "HLS or DASH manifest"
+        request = {
+            **request,
+            "url": url,
+            "engine": route.engine if is_manifest else request.get("engine") or route.engine,
+            "is_manifest": is_manifest,
+        }
         dialog = DownloadConfirmDialog(
             request,
             categories=list(self.config.categories),
@@ -743,6 +1064,8 @@ class OmniPullWindow(QMainWindow):
                 engine=request["engine"],
                 format_profile=selection["format_profile"],
                 referer=str(request.get("referer", "")),
+                user_agent=str(request.get("user_agent", "")),
+                is_manifest=is_manifest,
                 size_bytes=int(request.get("size_bytes") or 0),
                 resume_supported=bool(request.get("resumable", False)),
                 scheduled_at=scheduled_at,
@@ -776,13 +1099,53 @@ class OmniPullWindow(QMainWindow):
             for url in dialog.urls():
                 self.confirm_download({"url": url})
 
+    def page_grabber(self) -> None:
+        from omnipull.gui.page_grabber_dialog import PageGrabberDialog
+
+        dialog = PageGrabberDialog(config=self.config, parent=self, i18n=self.i18n)
+        if not dialog.exec():
+            return
+        queued = 0
+        try:
+            for asset, filename in dialog.selected_assets():
+                if asset.is_manifest:
+                    page_title = (
+                        dialog.resolution.page_title
+                        if dialog.resolution
+                        else asset.title
+                    )
+                    filename = f"{safe_filename(Path(page_title).stem or page_title)}.mp4"
+                self.manager.enqueue(
+                    asset.url,
+                    title=Path(filename).stem if asset.is_manifest else asset.title or filename,
+                    filename=filename,
+                    category=asset.category,
+                    destination=str(Path(dialog.destination.text()).expanduser() / asset.category),
+                    engine="auto" if asset.is_manifest else "builtin",
+                    referer=asset.referer,
+                    user_agent=asset.user_agent,
+                    is_manifest=asset.is_manifest,
+                    request_headers=asset.request_headers,
+                )
+                queued += 1
+        except (ValueError, KeyError) as exc:
+            QMessageBox.warning(
+                self, self.i18n.t("dialogs.errors.queue_title"), str(exc)
+            )
+            if not queued:
+                return
+        self.refresh()
+        if dialog.action == "now":
+            self.start_queue()
+        self._schedule_next_wakeup()
+
     def youtube_search(self) -> None:
         query, accepted = QInputDialog.getText(
             self, self.i18n.t("dialogs.search.title"), self.i18n.t("dialogs.search.prompt")
         )
         if not accepted or not query.strip():
             return
-        executable = shutil.which("yt-dlp")
+        executable = engine_executable("yt-dlp")
         if not executable:
             QMessageBox.warning(
                 self,
@@ -869,6 +1232,7 @@ class OmniPullWindow(QMainWindow):
             self,
             i18n=self.i18n,
             register_browser=self.register_browser_extension,
+            config=self.config,
         )
         dialog.exec()
 
@@ -884,9 +1248,16 @@ class OmniPullWindow(QMainWindow):
         dialog.exec()
 
     def _save_settings(self, directory: str, segments: int) -> None:
+        previous_directory = self.config.download_directory
+        previous_segments = self.config.max_segments
         self.config.download_directory = str(Path(directory).expanduser())
         self.config.max_segments = segments
-        self.store.save(self.config)
+        try:
+            self.store.save(self.config)
+        except (OSError, ValueError):
+            self.config.download_directory = previous_directory
+            self.config.max_segments = previous_segments
+            raise
         self.manager.config = self.config
         self.manager.http.segments = segments
         self.refresh()
@@ -1058,6 +1429,18 @@ class OmniPullWindow(QMainWindow):
         self.tray.retranslate_ui()
         self.refresh()
 
+    def keyPressEvent(self, event) -> None:
+        if (
+            self.download_table.hasFocus()
+            and event.key() in {Qt.Key.Key_Return, Qt.Key.Key_Enter}
+        ):
+            item = self._selected_item()
+            if item and item.get("status") == "completed":
+                self.open_selected_file()
+                event.accept()
+                return
+        super().keyPressEvent(event)
+
     def dragEnterEvent(self, event) -> None:
         if event.mimeData().hasUrls():
             event.acceptProposedAction()
@@ -1098,6 +1481,7 @@ class OmniPullWindow(QMainWindow):
 
 def _arguments(argv: list[str]) -> tuple[argparse.Namespace, list[str]]:
     parser = argparse.ArgumentParser(add_help=False)
+    parser.add_argument("--confirm-payload")
     parser.add_argument("--confirm-url")
     parser.add_argument("--confirm-title", default="")
     parser.add_argument("--confirm-referer", default="")
@@ -1107,12 +1491,85 @@ def _arguments(argv: list[str]) -> tuple[argparse.Namespace, list[str]]:
     return parser.parse_known_args(argv)
 
 
+def _decode_confirmation_payload(value: str) -> dict:
+    if len(value) > 90000:
+        raise ValueError("Confirmation payload is too large")
+    try:
+        decoded = base64.b64decode(value, validate=True)
+        payload = json.loads(decoded)
+    except (ValueError, json.JSONDecodeError) as exc:
+        raise ValueError("Confirmation payload must be valid base64-encoded JSON") from exc
+    if not isinstance(payload, dict):
+        raise ValueError("Confirmation payload must be a JSON object")
+    allowed = {
+        "url", "title", "referer", "page_url", "user_agent", "size_bytes",
+        "resumable", "is_manifest", "detected_formats",
+    }
+    if set(payload) - allowed:
+        raise ValueError("Confirmation payload contains unsupported fields")
+    return payload
+
+
+def _wake_existing_instance(config, confirmation: dict | None = None) -> bool:
+    endpoint = "/api/confirm" if confirmation is not None else "/api/wake"
+    payload = confirmation if confirmation is not None else {}
+    connection = http.client.HTTPConnection(
+        config.rpc_host, config.rpc_port, timeout=0.4
+    )
+    try:
+        connection.request(
+            "POST",
+            endpoint,
+            body=json.dumps(payload).encode("utf-8"),
+            headers={
+                "Authorization": f"Bearer {config.rpc_token}",
+                "Content-Type": "application/json",
+            },
+        )
+        response = connection.getresponse()
+        response.read()
+        if response.status == 200:
+            return True
+        server_header = str(response.getheader("Server", "") or "")
+        if server_header.startswith("OmniPullRPC/"):
+            logging.warning(
+                "An older OmniPull instance is running; close it and relaunch to "
+                "enable window wake-up and browser confirmations."
+            )
+            return True
+        return False
+    except (OSError, http.client.HTTPException):
+        return False
+    finally:
+        connection.close()
+
+
 def main() -> int:
     arguments, qt_arguments = _arguments(sys.argv[1:])
+    request = (
+        _decode_confirmation_payload(arguments.confirm_payload)
+        if arguments.confirm_payload
+        else None
+    )
+    if request is None and arguments.confirm_url:
+        request = {
+            "url": arguments.confirm_url,
+            "title": arguments.confirm_title,
+            "referer": arguments.confirm_referer,
+            "size_bytes": arguments.confirm_size,
+            "resumable": arguments.confirm_resumable,
+        }
+    config = ConfigStore().load()
+    if _wake_existing_instance(config, request):
+        return 0
+
     application = QApplication([sys.argv[0], *qt_arguments])
     application.setApplicationName("OmniPull")
     application.setDesktopFileName("omnipull")
-    config = ConfigStore().load()
+    from omnipull.gui.page_grabber_dialog import stop_active_page_scans
+
+    application.aboutToQuit.connect(stop_active_page_scans)
+    application.aboutToQuit.connect(stop_active_proxy_tests)
     i18n = I18nManager(config.language)
     application.setLayoutDirection(
         Qt.LayoutDirection.RightToLeft
@@ -1125,17 +1582,10 @@ def main() -> int:
     window = OmniPullWindow(
         config=config,
         i18n=i18n,
-        recover_interrupted=not bool(arguments.confirm_url),
+        recover_interrupted=not bool(request or arguments.confirm_url),
     )
     window.setWindowIcon(icon)
-    if arguments.confirm_url:
-        request = {
-            "url": arguments.confirm_url,
-            "title": arguments.confirm_title,
-            "referer": arguments.confirm_referer,
-            "size_bytes": arguments.confirm_size,
-            "resumable": arguments.confirm_resumable,
-        }
+    if request:
         action = window.confirm_download(request)
         if arguments.confirm_result:
             result_path = Path(arguments.confirm_result)

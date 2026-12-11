@@ -14,6 +14,7 @@ from pathlib import Path
 
 from omnipull import __version__
 from omnipull.core.config import ConfigStore, validate_download_url
+from omnipull.core.engines import engine_executable
 from omnipull.core.i18n import I18nManager
 from omnipull.core.ipc_server import serve
 from omnipull.core.native_host import register_browser_hosts
@@ -49,7 +50,7 @@ def _youtube_search(i18n: I18nManager) -> str:
     query = input(i18n.t("cli.search_prompt") + " ").strip()
     if not query:
         raise ValueError(i18n.t("cli.search_empty"))
-    executable = shutil.which("yt-dlp")
+    executable = engine_executable("yt-dlp")
     if not executable:
         raise RuntimeError(i18n.t("cli.search_requires_engine"))
     result = subprocess.run(

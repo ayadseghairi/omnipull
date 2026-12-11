@@ -11,13 +11,25 @@ SYSTEM_NATIVE_HOST="${SYSTEM_BIN_DIR}/omnipull-native-host"
 SYSTEM_APPLICATIONS_DIR="/usr/local/share/applications"
 SYSTEM_ICON_THEME_DIR="/usr/local/share/icons/hicolor"
 SYSTEM_DEPS=0
-for argument in "$@"; do
-  if [[ "$argument" == "--system-deps" ]]; then
-    SYSTEM_DEPS=1
+ALL_ENGINES=0
+
+run_sudo() {
+  if [[ -n "${SUDO_ASKPASS:-}" ]]; then
+    sudo -A "$@"
   else
-    echo "Unknown installer option: $argument" >&2
-    exit 2
+    sudo "$@"
   fi
+}
+
+for argument in "$@"; do
+  case "$argument" in
+    --system-deps) SYSTEM_DEPS=1 ;;
+    --all-engines) ALL_ENGINES=1 ;;
+    *)
+      echo "Unknown installer option: $argument" >&2
+      exit 2
+      ;;
+  esac
 done
 if [[ "$(uname -s)" != "Linux" ]]; then
   echo "install.sh supports Linux; use pip to install on Windows and macOS." >&2
@@ -35,12 +47,12 @@ fi
 
 if (( SYSTEM_DEPS )); then
   if command -v dnf >/dev/null 2>&1; then
-    sudo -A dnf install -y aria2 ffmpeg yt-dlp wget
+    run_sudo dnf install -y aria2 ffmpeg wget
   elif command -v apt-get >/dev/null 2>&1; then
-    sudo -A apt-get update
-    sudo -A apt-get install -y aria2 ffmpeg yt-dlp wget
+    run_sudo apt-get update
+    run_sudo apt-get install -y aria2 ffmpeg wget
   elif command -v pacman >/dev/null 2>&1; then
-    sudo -A pacman -Sy --needed aria2 ffmpeg yt-dlp wget
+    run_sudo pacman -Sy --needed aria2 ffmpeg wget
   else
     echo "No supported package manager found (dnf, apt-get, or pacman)." >&2
     exit 1
@@ -63,7 +75,11 @@ fi
 mkdir -p "$APP_DIR" "$BIN_DIR"
 "$PYTHON" -m venv "$APP_DIR/venv"
 "$APP_DIR/venv/bin/python" -m pip install --upgrade pip
-"$APP_DIR/venv/bin/python" -m pip install "${ROOT}[gui,icons]"
+"$APP_DIR/venv/bin/python" -m pip install "${ROOT}[gui,icons,browser-js]"
+"$APP_DIR/venv/bin/python" -m pip install --upgrade yt-dlp
+if (( ALL_ENGINES )); then
+  "$APP_DIR/venv/bin/python" -m pip install --upgrade spotdl gallery-dl streamlink
+fi
 "$APP_DIR/venv/bin/omnipull" --check-locales
 "$APP_DIR/venv/bin/python" "$ROOT/scripts/build_icons.py"
 if [[ ! -x "$APP_DIR/venv/bin/omnipull-native-host" ]]; then
@@ -76,6 +92,7 @@ cp -R -- "$ROOT/extensions/chromium" "$ROOT/extensions/firefox" \
 ln -sf "$APP_DIR/venv/bin/omnipull" "$BIN_DIR/omnipull"
 ln -sf "$APP_DIR/venv/bin/omnipull-gui" "$BIN_DIR/omnipull-gui"
 ln -sf "$APP_DIR/venv/bin/omnipull-native-host" "$NATIVE_HOST"
+mkdir -p "$HOME/.mozilla/native-messaging-hosts"
 "$BIN_DIR/omnipull" --register-browser abfemncgkgieoafaedcgdjlgaalmaied
 install -D -m 0644 "$ROOT/packaging/omnipull.desktop" \
   "$HOME/.local/share/applications/omnipull.desktop"
@@ -85,37 +102,41 @@ if command -v update-desktop-database >/dev/null 2>&1; then
   update-desktop-database "$HOME/.local/share/applications"
 fi
 
-sudo -A ln -sfn "$APP_DIR/venv/bin/omnipull-gui" "$SYSTEM_BIN_DIR/omnipull-gui"
-sudo -A ln -sfn "$APP_DIR/venv/bin/omnipull-native-host" "$SYSTEM_NATIVE_HOST"
-sudo -A install -D -m 0644 "$ROOT/packaging/omnipull.desktop" \
+run_sudo ln -sfn "$APP_DIR/venv/bin/omnipull-gui" "$SYSTEM_BIN_DIR/omnipull-gui"
+run_sudo ln -sfn "$APP_DIR/venv/bin/omnipull-native-host" "$SYSTEM_NATIVE_HOST"
+run_sudo install -D -m 0644 "$ROOT/packaging/omnipull.desktop" \
   "$SYSTEM_APPLICATIONS_DIR/omnipull.desktop"
-sudo -A install -D -m 0644 "$ROOT/assets/icon.svg" \
+run_sudo install -D -m 0644 "$ROOT/assets/icon.svg" \
   "$SYSTEM_ICON_THEME_DIR/scalable/apps/omnipull.svg"
 if [[ ! -f "$SYSTEM_ICON_THEME_DIR/index.theme" ]]; then
   if [[ -f /usr/share/icons/hicolor/index.theme ]]; then
-    sudo -A install -D -m 0644 /usr/share/icons/hicolor/index.theme \
+    run_sudo install -D -m 0644 /usr/share/icons/hicolor/index.theme \
       "$SYSTEM_ICON_THEME_DIR/index.theme"
   else
-    sudo -A install -D -m 0644 "$ROOT/packaging/hicolor.index.theme" \
+    run_sudo install -D -m 0644 "$ROOT/packaging/hicolor.index.theme" \
       "$SYSTEM_ICON_THEME_DIR/index.theme"
   fi
 fi
 for size in 16 32 48 64 128 256 512; do
-  sudo -A install -D -m 0644 "$ROOT/assets/icons/icon-${size}.png" \
+  run_sudo install -D -m 0644 "$ROOT/assets/icons/icon-${size}.png" \
     "$SYSTEM_ICON_THEME_DIR/${size}x${size}/apps/omnipull.png"
 done
 if command -v gtk-update-icon-cache >/dev/null 2>&1; then
-  sudo -A gtk-update-icon-cache -f -t "$SYSTEM_ICON_THEME_DIR"
+  run_sudo gtk-update-icon-cache -f -t "$SYSTEM_ICON_THEME_DIR"
 fi
 if command -v update-desktop-database >/dev/null 2>&1; then
-  sudo -A update-desktop-database "$SYSTEM_APPLICATIONS_DIR"
+  run_sudo update-desktop-database "$SYSTEM_APPLICATIONS_DIR"
 fi
 if [[ -d /usr/lib64/mozilla ]]; then
-  sudo -A install -D -m 0644 \
+  run_sudo install -D -m 0644 \
     "$HOME/.mozilla/native-messaging-hosts/com.ayadseghairi.omnipull.json" \
     /usr/lib64/mozilla/native-messaging-hosts/com.ayadseghairi.omnipull.json
 fi
 
 echo "OmniPull installed. Ensure ${BIN_DIR} is on PATH, then run: omnipull-gui"
-echo "Optional engines (yt-dlp, aria2c, spotdl, gallery-dl, streamlink, wget) are installed separately."
+if (( ALL_ENGINES )); then
+  echo "All optional Python media engines were installed in the OmniPull environment."
+else
+  echo "yt-dlp was installed in the OmniPull environment. Use --all-engines for spotDL, gallery-dl, and Streamlink."
+fi
 echo "Load extensions/chromium or extensions/firefox as an unpacked extension."

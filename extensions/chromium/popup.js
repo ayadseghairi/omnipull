@@ -19,7 +19,15 @@ function showStatus(message, failed = false) {
 }
 
 async function send(url, title = "", metadata = {}) {
-  const response = await api.runtime.sendMessage({ action: "confirm", url, title, ...metadata });
+  const response = await api.runtime.sendMessage({
+    action: "confirm",
+    url,
+    title: title || metadata.title || "",
+    pageUrl: metadata.pageUrl || metadata.page_url || metadata.referer || "",
+    referer: metadata.referer || metadata.pageUrl || "",
+    user_agent: metadata.user_agent || "",
+    ...metadata
+  });
   if (response?.setupRequired) showStatus("Native messaging setup is required.", true);
   if (response?.ok === false) throw new Error(response.error || "Could not queue link");
   return response;
@@ -27,6 +35,7 @@ async function send(url, title = "", metadata = {}) {
 
 function decisionMessage(response) {
   if (response?.status === "confirmation_cancelled") return "Download canceled";
+  if (response?.status === "launched") return "OmniPull was opened";
   return response?.action === "now" ? "Download started in OmniPull" : "Added to OmniPull queue";
 }
 
@@ -40,11 +49,16 @@ async function renderMedia() {
     list.append(empty);
     return;
   }
-  for (const media of detectedMedia) {
+  const prioritizedMedia = [...detectedMedia].sort(
+    (left, right) => Number(Boolean(right.is_manifest)) - Number(Boolean(left.is_manifest))
+  );
+  for (const media of prioritizedMedia) {
     const row = document.createElement("li");
     const address = document.createElement("span");
     address.className = "media-url";
-    address.textContent = media.url;
+    address.textContent = media.title
+      ? `${media.title} · ${media.is_manifest ? "Video stream" : media.url}`
+      : media.url;
     address.title = media.url;
     const button = document.createElement("button");
     button.className = "queue";
@@ -52,7 +66,7 @@ async function renderMedia() {
     button.textContent = "Queue";
     button.addEventListener("click", async () => {
       try {
-        const response = await send(media.url, "", media);
+        const response = await send(media.url, media.title || "", media);
         showStatus(decisionMessage(response));
       } catch (error) {
         showStatus(error.message, true);

@@ -3,7 +3,28 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from urllib.parse import urlsplit
+from urllib.parse import parse_qsl, unquote, urlsplit
+
+
+def is_hls_manifest_url(url: str) -> bool:
+    parsed = urlsplit(url)
+    if parsed.path.lower().endswith((".m3u8", ".mpd")):
+        return True
+    decoded_target = unquote(f"{parsed.path}?{parsed.query}").lower()
+    if "m3u8" in decoded_target or ".mpd" in decoded_target:
+        return True
+    for key, value in parse_qsl(parsed.query, keep_blank_values=True):
+        normalized_key = key.lower()
+        normalized_value = value.lower()
+        if normalized_key == "format" and normalized_value in {"m3u8", "mpd", "hls", "dash"}:
+            return True
+        if normalized_key == "mime" and normalized_value in {
+            "application/vnd.apple.mpegurl",
+            "application/x-mpegurl",
+            "application/dash+xml",
+        }:
+            return True
+    return False
 
 
 @dataclass(frozen=True)
@@ -14,9 +35,16 @@ class Route:
 
 
 class URLRouter:
-    def route(self, url: str, *, engine: str = "auto") -> Route:
+    def route(
+        self, url: str, *, engine: str = "auto", is_manifest: bool = False
+    ) -> Route:
+        if is_manifest or is_hls_manifest_url(url):
+            return Route("yt-dlp", "HLS or DASH manifest", ("ffmpeg",))
         if engine != "auto":
-            supported = {"yt-dlp", "aria2c", "spotdl", "gallery-dl", "streamlink", "wget", "builtin"}
+            supported = {
+                "yt-dlp", "aria2c", "spotdl", "gallery-dl",
+                "streamlink", "wget", "builtin", "ffmpeg",
+            }
             if engine not in supported:
                 raise ValueError(f"Unsupported engine: {engine}")
             return Route(engine, "Explicitly selected engine", ())
@@ -25,11 +53,16 @@ class URLRouter:
         path = parsed.path.lower()
         if host in {"open.spotify.com", "spotify.com"} or host.endswith(".spotify.com"):
             return Route("spotdl", "Spotify URL")
-        if any(path.endswith(suffix) for suffix in (".m3u8", ".mpd")):
-            return Route("streamlink", "Streaming playlist")
         if any(host.endswith(domain) for domain in ("instagram.com", "flickr.com", "pixiv.net", "reddit.com")):
             return Route("gallery-dl", "Gallery or social media page")
-        if any(host.endswith(domain) for domain in ("youtube.com", "youtu.be", "vimeo.com", "twitch.tv")):
+        if any(
+            host.endswith(domain)
+            for domain in (
+                "youtube.com", "youtu.be", "vimeo.com", "twitch.tv",
+                "tiktok.com", "x.com", "twitter.com", "facebook.com",
+                "soundcloud.com",
+            )
+        ):
             return Route("yt-dlp", "Supported media page")
         return Route("aria2c", "Direct URL", ("wget", "builtin"))
 

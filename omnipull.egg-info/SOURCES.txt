@@ -17,6 +17,7 @@ omnipull/core/engines.py
 omnipull/core/i18n.py
 omnipull/core/ipc_server.py
 omnipull/core/native_host.py
+omnipull/core/page_resolver.py
 omnipull/core/postprocess.py
 omnipull/core/queue_manager.py
 omnipull/core/router.py
@@ -25,9 +26,11 @@ omnipull/gui/app.py
 omnipull/gui/chunk_grid.py
 omnipull/gui/download_dialog.py
 omnipull/gui/icons.py
+omnipull/gui/page_grabber_dialog.py
 omnipull/gui/theme.py
 omnipull/gui/tray.py
 omnipull/gui/widgets.py
 omnipull/locales/ar.json
 omnipull/locales/en.json
 tests/test_core.py
+tests/test_page_resolver.py

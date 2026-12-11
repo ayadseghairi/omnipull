@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import base64
 import json
 import logging
 import os
 import re
 import shutil
+import subprocess
 import sys
 import tempfile
 from pathlib import Path
@@ -18,6 +20,34 @@ CHROME_EXTENSION_ID = "abfemncgkgieoafaedcgdjlgaalmaied"
 FIREFOX_EXTENSION_ID = "omnipull@ayadseghairi.github.com"
 HOST_NAME = "com.ayadseghairi.omnipull"
 CHROME_ID_PATTERN = re.compile(r"^[a-p]{32}$")
+
+
+def launch_confirmation_gui(payload: dict[str, Any]) -> None:
+    candidates = [
+        Path(sys.argv[0]).resolve().with_name("omnipull-gui"),
+        Path.home() / ".local/share/omnipull/venv/bin/omnipull-gui",
+    ]
+    located = shutil.which("omnipull-gui")
+    if located:
+        candidates.insert(0, Path(located))
+    gui = next((candidate for candidate in candidates if candidate.is_file()), None)
+    if gui is None:
+        raise RuntimeError("The omnipull-gui executable is not available on this system")
+    encoded_payload = base64.b64encode(
+        json.dumps(payload, separators=(",", ":")).encode("utf-8")
+    ).decode("ascii")
+    environment = os.environ.copy()
+    for variable in ("DISPLAY", "WAYLAND_DISPLAY"):
+        if variable in os.environ:
+            environment[variable] = os.environ[variable]
+    subprocess.Popen(
+        [str(gui), "--confirm-payload", encoded_payload],
+        start_new_session=True,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        env=environment,
+    )
 
 
 def _native_host_path() -> Path:

@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import asyncio
 import concurrent.futures
+import http.client
 import json
 import re
 import secrets
 import shutil
 import signal
 import socket
+import sys
 import threading
 import time
 import urllib.error
@@ -19,10 +21,19 @@ from typing import Callable
 from urllib.parse import unquote, urlsplit
 
 from .config import validate_download_url
+from .router import is_hls_manifest_url
 
 ProgressCallback = Callable[[int, int, float], None]
 ChunkCallback = Callable[[int, str, int, int, float, bool], None]
 StateCallback = Callable[[dict], None]
+
+
+def engine_executable(name: str) -> str | None:
+    virtualenv_bin = Path(sys.executable).absolute().parent
+    local_executable = shutil.which(name, path=str(virtualenv_bin))
+    if local_executable:
+        return local_executable
+    return shutil.which(name)
 
 
 class DownloadPaused(Exception):
@@ -58,6 +69,95 @@ def filename_from_url(url: str) -> str:
     return safe_filename(name or "download")
 
 
+def _safe_engine_header(value: str) -> str:
+    return re.sub(r"[\x00-\x1f\x7f]", "", str(value))[:4096]
+
+
+def validate_request_headers(headers: dict[str, str] | None) -> dict[str, str]:
+    result: dict[str, str] = {}
+    for name, value in (headers or {}).items():
+        if not re.fullmatch(r"[!#$%&'*+.^_`|~0-9A-Za-z-]{1,128}", str(name)):
+            raise ValueError("Invalid request header name")
+        if any(character in str(value) for character in "\r\n"):
+            raise ValueError(f"Invalid value for request header {name}")
+        result[str(name)] = str(value)[:8192]
+    if sum(len(name) + len(value) for name, value in result.items()) > 16384:
+        raise ValueError("Request headers exceed the 16 KiB limit")
+    return result
+
+
+def build_url_opener(proxy: str | None = None) -> urllib.request.OpenerDirector:
+    handlers: list[urllib.request.BaseHandler] = [_SafeRedirectHandler()]
+    if not proxy:
+        return urllib.request.build_opener(*handlers)
+
+    parsed = urlsplit(proxy)
+    if parsed.scheme.lower() == "http" or parsed.scheme.lower() == "https":
+        handlers.append(urllib.request.ProxyHandler({"http": proxy, "https": proxy}))
+        return urllib.request.build_opener(*handlers)
+    if parsed.scheme.lower() not in {"socks5", "socks5h"} or not parsed.hostname:
+        raise ValueError("Proxy URL must use http, https, socks5, or socks5h")
+
+    try:
+        import socks
+    except ImportError as exc:
+        raise EngineError("SOCKS proxy support requires the PySocks package") from exc
+
+    proxy_options = {
+        "proxy_type": socks.SOCKS5,
+        "proxy_addr": parsed.hostname,
+        "proxy_port": parsed.port or 1080,
+        "rdns": parsed.scheme.lower() == "socks5h",
+        "username": unquote(parsed.username) if parsed.username else None,
+        "password": unquote(parsed.password) if parsed.password else None,
+    }
+
+    class SocksHTTPConnection(http.client.HTTPConnection):
+        def connect(self):
+            self.sock = socks.create_connection(
+                (self.host, self.port),
+                timeout=self.timeout,
+                source_address=self.source_address,
+                **proxy_options,
+            )
+
+    class SocksHTTPSConnection(http.client.HTTPSConnection):
+        def connect(self):
+            raw_socket = socks.create_connection(
+                (self.host, self.port),
+                timeout=self.timeout,
+                source_address=self.source_address,
+                **proxy_options,
+            )
+            if self._tunnel_host:
+                self.sock = raw_socket
+                self._tunnel()
+                raw_socket = self.sock
+            self.sock = self._context.wrap_socket(
+                raw_socket, server_hostname=self.host
+            )
+
+    class SocksHTTPHandler(urllib.request.HTTPHandler):
+        def http_open(self, request):
+            return self.do_open(SocksHTTPConnection, request)
+
+    class SocksHTTPSHandler(urllib.request.HTTPSHandler):
+        def https_open(self, request):
+            return self.do_open(
+                SocksHTTPSConnection,
+                request,
+                context=self._context,
+                check_hostname=self._check_hostname,
+            )
+
+    handlers.extend((
+        urllib.request.ProxyHandler({}),
+        SocksHTTPHandler(),
+        SocksHTTPSHandler(),
+    ))
+    return urllib.request.build_opener(*handlers)
+
+
 class EngineError(RuntimeError):
     pass
 
@@ -70,11 +170,12 @@ class EngineRunner:
         "gallery-dl": ("gallery-dl",),
         "streamlink": ("streamlink",),
         "wget": ("wget",),
+        "ffmpeg": ("ffmpeg",),
     }
 
     def available(self, engine: str) -> bool:
         command = self.COMMANDS.get(engine)
-        return bool(command and shutil.which(command[0]))
+        return bool(command and engine_executable(command[0]))
 
     async def download(
         self,
@@ -86,12 +187,20 @@ class EngineRunner:
         proxy: str | None = None,
         speed_limit: int = 0,
         format_profile: str = "",
+        referer: str = "",
+        user_agent: str = "",
+        headers: dict[str, str] | None = None,
+        is_manifest: bool = False,
         control: DownloadControl | None = None,
         progress: ProgressCallback | None = None,
         chunk_progress: ChunkCallback | None = None,
     ) -> Path:
         validate_download_url(url)
+        request_headers = validate_request_headers(headers)
         directory.mkdir(parents=True, exist_ok=True)
+        manifest = is_manifest or is_hls_manifest_url(url)
+        if manifest and engine not in {"yt-dlp", "ffmpeg"}:
+            engine = "yt-dlp"
         if engine == "aria2c":
             return await self._download_aria2(
                 url, directory, filename=filename, proxy=proxy, speed_limit=speed_limit,
@@ -103,7 +212,18 @@ class EngineRunner:
                 "--sponsorblock-remove", "all", "--embed-metadata", "-P", str(directory),
             ]
             if filename:
-                args.extend(["-o", str(directory / safe_filename(filename))])
+                template_name = Path(safe_filename(filename)).stem or "download"
+                args.extend(["-o", str(directory / f"{template_name}.%(ext)s")])
+            if referer:
+                args.extend(["--referer", _safe_engine_header(referer)])
+            if user_agent:
+                args.extend(["--user-agent", _safe_engine_header(user_agent)])
+            for name, value in request_headers.items():
+                args.extend(["--add-headers", f"{name}:{value}"])
+            if manifest:
+                args.extend(["-N", "8"])
+                if format_profile not in {"1080p MP4", "720p MP4", "Best Video MKV"}:
+                    args.extend(["--merge-output-format", "mp4"])
             if format_profile == "1080p MP4":
                 args.extend(["-f", "bv*[height<=1080]+ba/b[height<=1080]", "--merge-output-format", "mp4"])
             elif format_profile == "720p MP4":
@@ -112,6 +232,8 @@ class EngineRunner:
                 args.extend(["--merge-output-format", "mkv"])
             elif format_profile == "Audio Only M4A":
                 args.extend(["-x", "--audio-format", "m4a"])
+            elif format_profile == "Audio Only MP3":
+                args.extend(["-x", "--audio-format", "mp3"])
             elif format_profile == "Subtitles":
                 args.extend(["--write-subs", "--all-subs", "--skip-download"])
             args.append(url)
@@ -121,6 +243,10 @@ class EngineRunner:
                 args[1:1] = ["--limit-rate", str(speed_limit)]
         elif engine == "spotdl":
             args = ["spotdl", "download", url, "--output", str(directory / "{title}.{output-ext}")]
+            if format_profile == "Audio Only M4A":
+                args.extend(["--format", "m4a"])
+            elif format_profile == "Audio Only MP3":
+                args.extend(["--format", "mp3"])
             if proxy:
                 args.extend(["--proxy", proxy])
         elif engine == "gallery-dl":
@@ -136,12 +262,47 @@ class EngineRunner:
             if filename:
                 args[1:1] = ["--output-document", str(directory / safe_filename(filename))]
             if proxy:
+                if urlsplit(proxy).scheme.lower().startswith("socks"):
+                    raise EngineError(
+                        "wget does not support SOCKS proxies; use the built-in downloader"
+                    )
                 args[1:1] = ["--execute", "use_proxy=yes", "--execute", f"http_proxy={proxy}", "--execute", f"https_proxy={proxy}"]
             if speed_limit:
                 args[1:1] = ["--limit-rate", str(speed_limit)]
+        elif engine == "ffmpeg":
+            output_format = "mkv" if format_profile == "Best Video MKV" else "mp4"
+            filename_stem = Path(safe_filename(filename or filename_from_url(url))).stem
+            output_path = directory / f"{filename_stem}.{output_format}"
+            args = ["ffmpeg", "-y"]
+            headers = []
+            if referer:
+                headers.append(f"Referer: {_safe_engine_header(referer)}\r\n")
+            if user_agent:
+                headers.append(f"User-Agent: {_safe_engine_header(user_agent)}\r\n")
+            headers.extend(
+                f"{name}: {_safe_engine_header(value)}\r\n"
+                for name, value in request_headers.items()
+            )
+            if headers:
+                args.extend(["-headers", "".join(headers)])
+            if proxy:
+                args.extend(["-http_proxy", proxy])
+            args.extend([
+                "-i", url, "-map", "0:v?", "-map", "0:a?", "-c", "copy",
+                "-movflags", "+faststart", str(output_path),
+            ])
         else:
             raise EngineError(f"Unknown external engine: {engine}")
 
+        previous_files = {
+            path: path.stat().st_mtime_ns
+            for path in directory.rglob("*")
+            if path.is_file()
+        }
+        executable = engine_executable(self.COMMANDS[engine][0])
+        if not executable:
+            raise EngineError(f"{engine} executable is not installed")
+        args[0] = executable
         process = await asyncio.create_subprocess_exec(
             *args, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT
         )
@@ -171,6 +332,23 @@ class EngineRunner:
         if process.returncode:
             detail = output.decode("utf-8", "replace")[-2000:]
             raise EngineError(f"{engine} exited with status {process.returncode}: {detail}")
+        sidecar_suffixes = {".part", ".temp"}
+        if engine in {"yt-dlp", "spotdl"}:
+            sidecar_suffixes.update(
+                {
+                    ".description", ".json", ".jpg", ".jpeg", ".lrc", ".nfo",
+                    ".png", ".srt", ".vtt", ".webp",
+                }
+            )
+        changed_files = [
+            path
+            for path in directory.rglob("*")
+            if path.is_file()
+            and path.suffix.lower() not in sidecar_suffixes
+            and previous_files.get(path) != path.stat().st_mtime_ns
+        ]
+        if changed_files:
+            return max(changed_files, key=lambda path: (path.stat().st_size, path.stat().st_mtime_ns))
         return directory
 
     @staticmethod
@@ -247,6 +425,12 @@ class EngineRunner:
             if filename:
                 options["out"] = safe_filename(filename)
             if proxy:
+                parsed_proxy = urlsplit(proxy)
+                if parsed_proxy.scheme.lower() == "socks5h":
+                    raise EngineError(
+                        "aria2c cannot guarantee remote DNS with socks5h; "
+                        "use the built-in downloader for this proxy"
+                    )
                 options["all-proxy"] = proxy
             if speed_limit:
                 options["max-overall-download-limit"] = str(speed_limit)
@@ -375,10 +559,7 @@ class ChunkedHTTPDownloader:
         self.user_agent = user_agent
 
     def _opener(self, proxy: str | None) -> urllib.request.OpenerDirector:
-        handlers: list[urllib.request.BaseHandler] = [_SafeRedirectHandler()]
-        if proxy:
-            handlers.append(urllib.request.ProxyHandler({"http": proxy, "https": proxy}))
-        return urllib.request.build_opener(*handlers)
+        return build_url_opener(proxy)
 
     def download(
         self,
@@ -387,6 +568,7 @@ class ChunkedHTTPDownloader:
         *,
         filename: str | None = None,
         proxy: str | None = None,
+        headers: dict[str, str] | None = None,
         speed_limit: int = 0,
         progress: ProgressCallback | None = None,
         chunk_progress: ChunkCallback | None = None,
@@ -397,8 +579,9 @@ class ChunkedHTTPDownloader:
         validate_download_url(url)
         directory.mkdir(parents=True, exist_ok=True)
         opener = self._opener(proxy)
-        headers = {"User-Agent": self.user_agent}
-        probe = urllib.request.Request(url, headers=headers, method="HEAD")
+        request_headers = {"User-Agent": self.user_agent}
+        request_headers.update(validate_request_headers(headers))
+        probe = urllib.request.Request(url, headers=request_headers, method="HEAD")
         total = 0
         etag = ""
         ranges = False
@@ -428,11 +611,11 @@ class ChunkedHTTPDownloader:
 
         if total > 0 and ranges and total >= 2 * 1024 * 1024 and self.segments > 1:
             return self._download_ranges(
-                url, target, total, etag, opener, headers, part_dir,
+                url, target, total, etag, opener, request_headers, part_dir,
                 speed_limit, progress, chunk_progress, state_callback, control,
             )
         return self._download_single(
-            url, target, total, etag, ranges, opener, headers, single_part,
+            url, target, total, etag, ranges, opener, request_headers, single_part,
             speed_limit, progress, chunk_progress, state_callback, control,
         )
 
@@ -665,5 +848,10 @@ class ChunkedHTTPDownloader:
 class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         validate_download_url(newurl)
-        return super().redirect_request(req, fp, code, msg, headers, newurl)
+        redirected = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if redirected and urlsplit(req.full_url).netloc.lower() != urlsplit(newurl).netloc.lower():
+            redirected.remove_header("Cookie")
+            redirected.remove_header("Authorization")
+            redirected.remove_header("Proxy-Authorization")
+        return redirected
 

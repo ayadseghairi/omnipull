@@ -11,15 +11,22 @@ import sys
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlsplit
+from urllib.parse import quote, urlsplit
 
 
 DEFAULT_CATEGORIES = {
     "Video": [".mp4", ".mkv", ".webm", ".mov"],
     "Music": [".mp3", ".flac", ".m4a", ".ogg", ".opus"],
     "Software": [".exe", ".msi", ".deb", ".rpm", ".pkg", ".AppImage"],
-    "Documents": [".pdf", ".docx", ".odt", ".txt", ".epub"],
+    "Documents": [
+        ".pdf", ".doc", ".docx", ".odt", ".rtf", ".txt", ".epub", ".csv",
+        ".xls", ".xlsx", ".ppt", ".pptx",
+    ],
     "Torrents": [".torrent"],
+    "Compressed": [
+        ".zip", ".rar", ".7z", ".tar", ".gz", ".bz2", ".xz", ".zst", ".tgz",
+    ],
+    "Images": [".png", ".jpg", ".jpeg", ".gif", ".webp", ".avif", ".svg"],
 }
 
 
@@ -45,11 +52,44 @@ class AppConfig:
     proxy: str | None = None
     tor_proxy: str | None = None
     use_tor: bool = False
+    proxy_enabled: bool = False
+    proxy_type: str = "http"
+    proxy_host: str = "127.0.0.1"
+    proxy_port: int = 8080
+    proxy_username: str = ""
+    proxy_password: str = ""
     categories: dict[str, list[str]] = field(
         default_factory=lambda: {key: list(value) for key, value in DEFAULT_CATEGORIES.items()}
     )
     rules: list[dict[str, str]] = field(default_factory=list)
     language: str = "en"
+
+    def get_proxy_url(self) -> str | None:
+        if self.proxy_enabled:
+            scheme = self.proxy_type.lower()
+            username = quote(self.proxy_username, safe="")
+            password = quote(self.proxy_password, safe="")
+            credentials = f"{username}:{password}@" if username or password else ""
+            host = self.proxy_host.strip()
+            if ":" in host and not host.startswith("["):
+                host = f"[{host}]"
+            return f"{scheme}://{credentials}{host}:{self.proxy_port}"
+        if self.use_tor and self.tor_proxy:
+            return self.tor_proxy
+        return self.proxy
+
+    def get_masked_proxy_url(self) -> str | None:
+        proxy_url = self.get_proxy_url()
+        if not proxy_url:
+            return None
+        parsed = urlsplit(proxy_url)
+        if parsed.username is None and parsed.password is None:
+            return proxy_url
+        host = parsed.hostname or ""
+        if ":" in host and not host.startswith("["):
+            host = f"[{host}]"
+        port = f":{parsed.port}" if parsed.port else ""
+        return f"{parsed.scheme}://****:****@{host}{port}"
 
 
 class ConfigStore:
@@ -83,6 +123,10 @@ class ConfigStore:
             self.path.chmod(0o600)
 
     @staticmethod
+    def validate(config: AppConfig) -> None:
+        ConfigStore._validate(config)
+
+    @staticmethod
     def _validate(config: AppConfig) -> None:
         try:
             rpc_address = ipaddress.ip_address(config.rpc_host)
@@ -98,6 +142,69 @@ class ConfigStore:
             raise ValueError("speed_limit_bytes cannot be negative")
         if config.use_tor and not config.tor_proxy:
             raise ValueError("tor_proxy is required when use_tor is enabled")
+        for label, value in (("proxy", config.proxy), ("tor_proxy", config.tor_proxy)):
+            if value is None:
+                continue
+            try:
+                parsed_proxy = urlsplit(value)
+                proxy_port = parsed_proxy.port
+            except (TypeError, ValueError) as exc:
+                raise ValueError(f"{label} must be a valid proxy URL") from exc
+            if (
+                parsed_proxy.scheme.lower() not in {"http", "https", "socks5", "socks5h"}
+                or not parsed_proxy.hostname
+                or parsed_proxy.path not in {"", "/"}
+                or parsed_proxy.query
+                or parsed_proxy.fragment
+                or (proxy_port is not None and not 1 <= proxy_port <= 65535)
+            ):
+                raise ValueError(f"{label} must be a valid HTTP(S) or SOCKS5 proxy URL")
+        if not isinstance(config.proxy_type, str) or config.proxy_type not in {
+            "http", "https", "socks5", "socks5h"
+        }:
+            raise ValueError("proxy_type must be http, https, socks5, or socks5h")
+        if not isinstance(config.proxy_port, int) or not 1 <= config.proxy_port <= 65535:
+            raise ValueError("proxy_port must be between 1 and 65535")
+        if not isinstance(config.proxy_host, str):
+            raise ValueError("proxy_host must be text")
+        if not isinstance(config.proxy_username, str) or not isinstance(config.proxy_password, str):
+            raise ValueError("proxy credentials must be text")
+        if config.proxy_enabled and not config.proxy_host.strip():
+            raise ValueError("proxy_host is required when proxy is enabled")
+        proxy_host = config.proxy_host.strip()
+        normalized_host = (
+            proxy_host[1:-1]
+            if proxy_host.startswith("[") and proxy_host.endswith("]")
+            else proxy_host
+        )
+        if (
+            not normalized_host
+            or any(character.isspace() or character in "/?#@" for character in normalized_host)
+            or len(normalized_host) > 253
+        ):
+            raise ValueError("proxy_host contains invalid characters")
+        if ":" in normalized_host:
+            try:
+                ipaddress.IPv6Address(normalized_host)
+            except ValueError as exc:
+                raise ValueError("proxy_host must be a hostname or IP address") from exc
+        elif any(
+            not label
+            or len(label) > 63
+            or label.startswith("-")
+            or label.endswith("-")
+            or not all(character.isalnum() or character == "-" for character in label)
+            for label in normalized_host.rstrip(".").split(".")
+        ):
+            raise ValueError("proxy_host must be a hostname or IP address")
+        if any(character in config.proxy_username + config.proxy_password for character in "\r\n"):
+            raise ValueError("proxy credentials contain invalid characters")
+        if len(config.proxy_username) > 1024 or len(config.proxy_password) > 1024:
+            raise ValueError("proxy credentials must not exceed 1024 characters")
+        if not isinstance(config.categories, dict):
+            raise ValueError("categories must be an object")
+        for category, extensions in DEFAULT_CATEGORIES.items():
+            config.categories.setdefault(category, list(extensions))
         if not config.rpc_token:
             raise ValueError("rpc_token cannot be empty")
         if not isinstance(config.language, str) or not config.language.strip():

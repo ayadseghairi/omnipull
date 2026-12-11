@@ -19,13 +19,24 @@ OmniPull is an open-source download queue and desktop companion. It routes suppo
 
 ## Features
 
+- Six unified external engines—`yt-dlp`, `aria2c`, `spotDL`, `gallery-dl`, `Streamlink`, and `wget`—plus OmniPull's built-in HTTP(S) downloader.
+- Translucent Fire-Red, IDM-style desktop UI with a GitHub-style chunk grid, live transfer telemetry, and a floating browser video download button.
+- Plug-and-play JSON translations with runtime language switching and right-to-left layout support.
 - Persistent SQLite queue with categories, priorities, import, scheduled starts, pause/resume, retryable failures, and interrupted-transfer recovery.
-- URL routing to `yt-dlp`, `aria2c`, `spotDL`, `gallery-dl`, `Streamlink`, `wget`, or the built-in HTTP(S) downloader.
 - Multi-segment HTTP(S) transfers when servers advertise byte-range support, configurable segment count, proxy support, and a byte-per-second limit.
 - CLI, optional PySide6 desktop GUI, system tray, and systemd user timer.
-- Chromium/Brave/Edge and Firefox extensions with an IDM-style confirmation window, optional download interception, and recent media URL detection.
+- Chromium/Brave/Edge and Firefox extensions with an IDM-style confirmation window, media-page detection, optional download interception, and recent media URL detection.
+- Page Grabber scans rendered pages with an optional Playwright/system-browser engine, filters discovered video, audio, image, document, and archive assets, and queues selected files with page-session headers held only in memory.
+- HTTP(S), SOCKS5, and SOCKS5-with-remote-DNS proxy settings are shared with the built-in downloader and command-line engines that support the selected proxy protocol; credentials are masked in the GUI and never included in the queue database.
 - Checksum calculation, safe archive extraction, EBU R128 normalization via ffmpeg, audio tags via Mutagen, M3U playlists, and Jellyfin/Kodi-style NFO output.
-- Runtime-selectable JSON locales with automatic RTL/LTR layout and English fallback.
+
+## Screenshots
+
+The illustrations below are clearly marked placeholders for release screenshots. Replace them with captured application images while retaining the same filenames.
+
+| Download manager | Chunk grid | Browser integration |
+| --- | --- | --- |
+| ![OmniPull download manager screenshot placeholder](assets/screenshots/main-window.svg) | ![OmniPull chunk grid screenshot placeholder](assets/screenshots/chunk-grid.svg) | ![OmniPull browser integration screenshot placeholder](assets/screenshots/browser-button.svg) |
 
 ## Architecture
 
@@ -58,17 +69,23 @@ cd omnipull
 bash install.sh
 ```
 
-This creates an isolated Python environment under `~/.local/share/omnipull`, installs the GUI/icon extras, generates PNG assets, installs the launcher and hicolor icons under `/usr/local/share`, adds commands to `~/.local/bin`, and registers the Native Messaging host for detected Chromium-family browsers and Firefox. It may prompt for authorization through `sudo -A`. Ensure `~/.local/bin` is on `PATH`.
+This creates an isolated Python environment under `~/.local/share/omnipull`, installs the GUI/icon extras and the latest `yt-dlp` from PyPI, generates PNG assets, installs the launcher and hicolor icons under `/usr/local/share`, adds commands to `~/.local/bin`, and registers the Native Messaging host for detected Chromium-family browsers and Firefox. Ensure `~/.local/bin` is on `PATH`.
 
 The SVG source is [assets/icon.svg](assets/icon.svg); `scripts/build_icons.py` creates the desktop-resolution and browser-extension PNG variants.
 
-To install recommended Linux command-line engines using the detected package manager, run:
+To install system tools (`aria2`, `ffmpeg`, and `wget`) using the detected package manager, run:
 
 ```bash
 bash install.sh --system-deps
 ```
 
-The installer supports Fedora (`dnf`), Debian/Ubuntu (`apt-get`), and Arch (`pacman`). System package installation uses `sudo -A` and may ask for authorization.
+The installer supports Fedora (`dnf`), Debian/Ubuntu (`apt-get`), and Arch (`pacman`). It deliberately installs `yt-dlp` into OmniPull's virtual environment rather than using potentially stale distribution packages. `sudo` prompts for authorization only when a system-level install step is needed.
+
+To also install `spotDL`, `gallery-dl`, and `Streamlink` into OmniPull's virtual environment:
+
+```bash
+bash install.sh --all-engines
+```
 
 Remove the application while preserving the queue/config:
 
@@ -91,7 +108,7 @@ python -m pip install .
 python -m pip install '.[gui]'
 ```
 
-Install optional media engines separately using their official project instructions. OmniPull detects `yt-dlp`, `aria2c`, `spotdl`, `gallery-dl`, `streamlink`, and `wget` from `PATH`. `ffmpeg` enables audio normalization and is used by some media engines.
+Install optional media engines separately using their official project instructions, or use `bash install.sh --all-engines` on Linux. OmniPull detects executables in its own virtual environment before searching `PATH`, so a system-installed older `yt-dlp` does not override the installer-managed version. `ffmpeg` enables audio normalization and is used by some media engines. The installer includes the optional Playwright Python package, but does not download browser binaries; Page Grabber uses an installed Chromium-compatible browser when available and otherwise falls back to ordinary HTML parsing.
 
 ### Browser extensions
 
@@ -99,9 +116,9 @@ Load `extensions/chromium` as an unpacked extension in Chromium, Brave, or Edge,
 
 The Linux installer copies both extension bundles to `$XDG_DATA_HOME/omnipull/extensions` (or `~/.local/share/omnipull/extensions` when unset); the GUI's **Browser extension** action opens that installed directory.
 
-If the extension reports that its native host is unavailable, use **Copy Extension ID** in its setup guide and run `omnipull --register-browser <extension-id>`, then restart the browser. The GUI Settings dialog also provides a registration button.
+The Chromium manifest includes a pinned public key, so unpacked installs always use extension ID `abfemncgkgieoafaedcgdjlgaalmaied`; the Linux installer registers that ID automatically. If you install the extension manually and need native messaging, run `omnipull --register-browser abfemncgkgieoafaedcgdjlgaalmaied`, then restart the browser. The GUI Settings dialog also provides a registration button.
 
-The bridge sends a video URL only after the user clicks its in-page download button and confirms the desktop dialog. It sends the selected URL, title, referer origin, and available size/range metadata; it never reads or forwards browser cookies, passwords, or page contents.
+The browser bridge sends a video URL only after the user clicks its in-page download button and confirms the desktop dialog. The extension sends the selected URL, title, referer, and available size/range metadata; it does not read or forward browser cookies, passwords, or page contents. Separately, when the user explicitly scans a page in the desktop Page Grabber, its local browser session may provide matching cookies to the selected download; those headers remain in memory and are not written to the queue database. Page discovery does not solve challenges or bypass access controls.
 
 ## Usage
 
@@ -147,7 +164,7 @@ Configuration is stored in the platform's user configuration directory:
 - macOS: `~/Library/Application Support/omnipull/config.json`
 - Windows: `%APPDATA%\\omnipull\\config.json`
 
-OmniPull validates every submitted URL as absolute HTTP(S), rejects embedded credentials, localhost, and hosts resolving to non-public IP addresses. The built-in downloader also checks redirect targets. External engines handle their own redirects and may make additional requests, so their redirect destinations cannot be fully constrained by OmniPull; only queue URLs from sources you trust and run with ordinary user privileges. Configure proxy, Tor proxy, speed limit, and segment count in `config.json`. Never expose the RPC port to a network interface or share the bearer token.
+OmniPull validates every submitted URL as absolute HTTP(S), rejects embedded credentials, localhost, and hosts resolving to non-public IP addresses. The built-in downloader and Page Grabber also check redirect/request targets. External engines handle their own redirects and may make additional requests, so their redirect destinations cannot be fully constrained by OmniPull; only queue URLs from sources you trust and run with ordinary user privileges. Configure HTTP(S) or SOCKS5 proxy settings in **Settings → Network**; legacy proxy values are migrated when saved. Proxy credentials are stored in the user configuration file, which OmniPull restricts to owner-only permissions on Unix-like systems. Never expose the RPC port to a network interface or share the bearer token.
 
 Browser download interception is opt-in and disabled initially. Built-in ranged HTTP transfers persist their partial chunks and validators for resume; aria2 and yt-dlp use their own continuation files/options. The GUI displays live progress and chunk states when provided by the selected engine. Scheduled queue items start automatically at their selected time while ordinary queued items remain idle until started. Media detection retains recent media URLs locally in extension storage. The included native-host installer registers Linux browser locations; macOS/Windows users must register the Native Messaging manifest using their browser's platform-specific conventions.
 

@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import asyncio
+import base64
+import hashlib
 import http.client
 import json
 import shutil
@@ -14,6 +16,7 @@ import pytest
 
 from omnipull.core.config import AppConfig, ConfigStore, validate_download_url
 from omnipull.core.engines import ChunkedHTTPDownloader, DownloadControl, DownloadPaused
+from omnipull.core.engines import engine_executable
 from omnipull.core.i18n import I18nManager
 from omnipull.core.ipc_server import RPCServer, create_handler
 from omnipull.core.native_host import (
@@ -78,8 +81,134 @@ def test_url_validation_rejects_unsafe_urls(url):
 def test_router_selects_media_engines():
     router = URLRouter()
     assert router.route("https://www.youtube.com/watch?v=abc").engine == "yt-dlp"
-    assert router.route("https://cdn.example.org/live.m3u8").engine == "streamlink"
+    assert router.route("https://www.tiktok.com/@creator/video/123").engine == "yt-dlp"
+    assert router.route("https://x.com/creator/status/123").engine == "yt-dlp"
+    assert router.route("https://www.facebook.com/watch/?v=123").engine == "yt-dlp"
+    assert router.route("https://soundcloud.com/creator/track").engine == "yt-dlp"
+    assert router.route("https://cdn.example.org/live.m3u8").engine == "yt-dlp"
     assert router.route("https://cdn.example.org/archive.zip").engine == "aria2c"
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "https://cdn.example.org/master.m3u8",
+        "https://cdn.example.org/stream?format=m3u8",
+        "https://cdn.example.org/stream?mime=application%2Fvnd.apple.mpegurl",
+        "https://cdn.example.org/manifest.mpd",
+    ],
+)
+def test_router_keeps_hls_and_dash_manifests_off_raw_downloaders(url):
+    route = URLRouter().route(url)
+    assert route.engine == "yt-dlp"
+    assert route.fallbacks == ("ffmpeg",)
+
+
+def test_router_accepts_manifest_detected_from_response_content_type():
+    route = URLRouter().route("https://cdn.example.org/manifest", is_manifest=True)
+    assert route.engine == "yt-dlp"
+    assert route.fallbacks == ("ffmpeg",)
+
+
+def test_chromium_manifest_key_pins_expected_extension_id():
+    manifest_path = Path(__file__).resolve().parents[1] / "extensions" / "chromium" / "manifest.json"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    digest = hashlib.sha256(base64.b64decode(manifest["key"])).digest()[:16]
+    extension_id = "".join(
+        "abcdefghijklmnop"[nibble]
+        for byte in digest
+        for nibble in (byte >> 4, byte & 0x0F)
+    )
+    assert extension_id == CHROME_EXTENSION_ID
+
+
+def test_engine_executable_prefers_omnipull_virtual_environment(tmp_path, monkeypatch):
+    venv_bin = tmp_path / "venv" / "bin"
+    system_bin = tmp_path / "system-bin"
+    venv_bin.mkdir(parents=True)
+    system_bin.mkdir()
+    local_engine = venv_bin / "yt-dlp"
+    system_engine = system_bin / "yt-dlp"
+    for executable in (local_engine, system_engine):
+        executable.write_text("#!/bin/sh\n", encoding="utf-8")
+        executable.chmod(0o755)
+    monkeypatch.setattr("omnipull.core.engines.sys.executable", str(venv_bin / "python"))
+    monkeypatch.setenv("PATH", str(system_bin))
+    assert engine_executable("yt-dlp") == str(local_engine)
+
+
+def test_external_engine_returns_the_created_download_file(tmp_path, monkeypatch):
+    import omnipull.core.engines as engines
+
+    class EmptyOutput:
+        async def read(self, _size):
+            return b""
+
+    class FinishedProcess:
+        stdout = EmptyOutput()
+        returncode = 0
+
+        async def wait(self):
+            return 0
+
+    async def create_process(*_args, **_kwargs):
+        (tmp_path / "resolved-video.mp4").write_bytes(b"video")
+        return FinishedProcess()
+
+    monkeypatch.setattr(engines, "validate_download_url", lambda value: value)
+    monkeypatch.setattr(engines, "engine_executable", lambda _name: "/usr/bin/yt-dlp")
+    monkeypatch.setattr(engines.asyncio, "create_subprocess_exec", create_process)
+    result = asyncio.run(
+        engines.EngineRunner().download(
+            "yt-dlp", "https://example.org/watch", tmp_path, filename="video"
+        )
+    )
+    assert result.name == "resolved-video.mp4"
+
+
+def test_ytdlp_manifest_download_preserves_browser_headers_and_merges(tmp_path, monkeypatch):
+    import omnipull.core.engines as engines
+
+    calls = {}
+
+    class EmptyOutput:
+        async def read(self, _size):
+            return b""
+
+    class FinishedProcess:
+        stdout = EmptyOutput()
+        returncode = 0
+
+        async def wait(self):
+            return 0
+
+    async def create_process(*args, **_kwargs):
+        calls["args"] = list(args)
+        (tmp_path / "resolved-video.mp4").write_bytes(b"video")
+        return FinishedProcess()
+
+    monkeypatch.setattr(engines, "validate_download_url", lambda value: value)
+    monkeypatch.setattr(engines, "engine_executable", lambda _name: "/usr/bin/yt-dlp")
+    monkeypatch.setattr(engines.asyncio, "create_subprocess_exec", create_process)
+    asyncio.run(
+        engines.EngineRunner().download(
+            "yt-dlp",
+            "https://cdn.example.org/master.m3u8",
+            tmp_path,
+            filename="Page title.mp4",
+            format_profile="1080p MP4",
+            referer="https://example.org/watch?id=42",
+            user_agent="Browser/1.0",
+            is_manifest=True,
+        )
+    )
+    args = calls["args"]
+    assert args[0] == "/usr/bin/yt-dlp"
+    assert args[args.index("--referer") + 1] == "https://example.org/watch?id=42"
+    assert args[args.index("--user-agent") + 1] == "Browser/1.0"
+    assert args[args.index("-N") + 1] == "8"
+    assert args[args.index("--merge-output-format") + 1] == "mp4"
+    assert "aria2c" not in args
 
 
 def test_queue_persists_items_and_status(tmp_path, monkeypatch):
@@ -133,6 +262,185 @@ def test_native_host_registration_writes_browser_manifests(tmp_path, monkeypatch
         register_browser_hosts("invalid")
 
 
+def test_native_host_launches_detached_gui_when_rpc_is_unavailable(monkeypatch):
+    import omnipull.core.ipc_server as ipc_server
+    import omnipull.core.native_host as native_host
+
+    launched = {}
+    monkeypatch.setattr(ipc_server, "validate_download_url", lambda value: value)
+
+    class RefusedConnection:
+        def __init__(self, *_args, **_kwargs):
+            pass
+
+        def request(self, *_args, **_kwargs):
+            raise ConnectionRefusedError
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(
+        ipc_server.http.client, "HTTPConnection", RefusedConnection
+    )
+    monkeypatch.setattr(
+        native_host,
+        "launch_confirmation_gui",
+        lambda payload: launched.update(payload),
+    )
+    result = ipc_server._show_confirmation(
+        {
+            "url": "https://cdn.example.org/master.m3u8",
+            "title": "Sample video",
+            "page_url": "https://example.org/watch?id=7",
+            "referer": "https://example.org/watch?id=7",
+            "user_agent": "Browser/1.0",
+            "is_manifest": True,
+        }
+    )
+    assert result == {"ok": True, "status": "launched"}
+    assert launched["url"] == "https://cdn.example.org/master.m3u8"
+    assert launched["page_url"] == "https://example.org/watch?id=7"
+    assert launched["user_agent"] == "Browser/1.0"
+    assert launched["is_manifest"] is True
+
+
+def test_detached_gui_launcher_uses_payload_and_desktop_environment(tmp_path, monkeypatch):
+    import omnipull.core.native_host as native_host
+
+    home = tmp_path / "home"
+    gui = home / ".local/share/omnipull/venv/bin/omnipull-gui"
+    gui.parent.mkdir(parents=True)
+    gui.write_text("", encoding="utf-8")
+    calls = {}
+    monkeypatch.setattr(native_host.Path, "home", classmethod(lambda _cls: home))
+    monkeypatch.setattr(native_host.sys, "argv", [str(tmp_path / "omnipull-native-host")])
+    monkeypatch.setattr(native_host.shutil, "which", lambda _name: None)
+    monkeypatch.setattr(
+        native_host.subprocess,
+        "Popen",
+        lambda *args, **kwargs: calls.update(args=args, kwargs=kwargs),
+    )
+    monkeypatch.setenv("DISPLAY", ":8")
+    monkeypatch.setenv("WAYLAND_DISPLAY", "wayland-1")
+    payload = {"url": "https://example.org/video"}
+    native_host.launch_confirmation_gui(payload)
+    args = calls["args"][0]
+    assert args[0] == str(gui)
+    assert args[1] == "--confirm-payload"
+    assert json.loads(base64.b64decode(args[2])) == payload
+    assert calls["kwargs"]["start_new_session"] is True
+    assert calls["kwargs"]["stdin"] is native_host.subprocess.DEVNULL
+    assert calls["kwargs"]["env"]["DISPLAY"] == ":8"
+    assert calls["kwargs"]["env"]["WAYLAND_DISPLAY"] == "wayland-1"
+
+
+def test_gui_confirmation_payload_decoding():
+    from omnipull.gui.app import _decode_confirmation_payload
+
+    encoded = base64.b64encode(
+        json.dumps(
+            {
+                "url": "https://cdn.example.org/master.m3u8",
+                "title": "Sample video",
+                "is_manifest": True,
+                "user_agent": "Browser/1.0",
+            }
+        ).encode("utf-8")
+    ).decode("ascii")
+    assert _decode_confirmation_payload(encoded)["is_manifest"] is True
+    with pytest.raises(ValueError):
+        _decode_confirmation_payload("not-base64")
+
+
+def test_open_file_double_click_accepts_items_and_model_indexes(monkeypatch):
+    monkeypatch.setenv("QT_QPA_PLATFORM", "offscreen")
+    from types import SimpleNamespace
+
+    from PySide6.QtCore import Qt
+    from PySide6.QtWidgets import QApplication, QTableWidget, QTableWidgetItem
+
+    from omnipull.gui.app import OmniPullWindow
+
+    application = QApplication.instance() or QApplication([])
+    table = QTableWidget(1, 1)
+    item = QTableWidgetItem("completed file")
+    item.setData(Qt.ItemDataRole.UserRole, "download-id")
+    table.setItem(0, 0, item)
+    opened = []
+    window = SimpleNamespace(
+        download_table=table,
+        manager=SimpleNamespace(
+            list=lambda: [{"id": "download-id", "status": "completed"}]
+        ),
+        open_selected_file=lambda: opened.append(True),
+    )
+
+    OmniPullWindow._open_file_on_double_click(window, item)
+    OmniPullWindow._open_file_on_double_click(window, table.model().index(0, 0))
+    assert opened == [True, True]
+    application.processEvents()
+
+
+def test_hls_confirmation_dialog_uses_page_filename_and_available_resolutions(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setenv("QT_QPA_PLATFORM", "offscreen")
+    import omnipull.gui.download_dialog as download_dialog
+    from PySide6.QtWidgets import QApplication
+
+    application = QApplication.instance() or QApplication([])
+    monkeypatch.setattr(download_dialog, "engine_executable", lambda _engine: None)
+    page_url = "https://example.org/watch?id=8"
+    dialog = download_dialog.DownloadConfirmDialog(
+        {
+            "url": "https://cdn.example.org/master.m3u8",
+            "title": "Sample video - YouTube",
+            "page_url": page_url,
+            "referer": page_url,
+            "is_manifest": True,
+        },
+        categories=["Video"],
+        default_directory=str(tmp_path),
+        engine="yt-dlp",
+        segments=8,
+        i18n=I18nManager("en"),
+    )
+    assert dialog.metadata_probe is not None
+    assert dialog.metadata_probe.wait(2000)
+    assert dialog.filename.text() == "Sample video.mp4"
+    assert dialog.referer.text() == page_url
+    assert dialog.engine.text() == "HLS Video Stream (yt-dlp + ffmpeg)"
+
+    dialog._metadata_loaded(
+        {
+            "title": "Resolved title",
+            "duration": 120,
+            "formats": [
+                {"height": 1080, "vcodec": "avc1"},
+                {"height": 720, "vcodec": "avc1"},
+            ],
+        }
+    )
+    assert dialog.filename.text() == "Resolved title.mp4"
+    assert dialog.format_selector.model().item(
+        dialog.format_selector.findData("1080p MP4")
+    ).isEnabled()
+    dialog._metadata_loaded(
+        {
+            "title": "Resolved title",
+            "formats": [{"height": 720, "vcodec": "avc1"}],
+        }
+    )
+    assert not dialog.format_selector.model().item(
+        dialog.format_selector.findData("1080p MP4")
+    ).isEnabled()
+    assert dialog.format_selector.model().item(
+        dialog.format_selector.findData("720p MP4")
+    ).isEnabled()
+    dialog.reject()
+    application.processEvents()
+
+
 def test_extension_http_fallback_requires_registered_extension_and_excludes_cookies(
     tmp_path, monkeypatch
 ):
@@ -151,11 +459,13 @@ def test_extension_http_fallback_requires_registered_extension_and_excludes_cook
     )
     monkeypatch.setattr(ipc_server, "config_directory", lambda: config_directory)
     monkeypatch.setattr(ipc_server, "validate_download_url", lambda url: url)
-    monkeypatch.setattr(
-        ipc_server,
-        "_show_confirmation",
-        lambda _request: {"ok": True, "status": "confirmation_accepted", "action": "later"},
-    )
+    confirmation_request = {}
+
+    def show_confirmation(request):
+        confirmation_request.update(request)
+        return {"ok": True, "status": "confirmation_accepted", "action": "later"}
+
+    monkeypatch.setattr(ipc_server, "_show_confirmation", show_confirmation)
     manager = QueueManager(str(tmp_path / "queue.sqlite3"), AppConfig())
     server = RPCServer(
         ("127.0.0.1", 0), create_handler(manager, "test-token")
@@ -171,7 +481,7 @@ def test_extension_http_fallback_requires_registered_extension_and_excludes_cook
         connection = http.client.HTTPConnection(*server.server_address, timeout=5)
         connection.request(
             "OPTIONS",
-            "/api/intercept",
+            "/api/confirm",
             headers={
                 "Origin": origin,
                 "Access-Control-Request-Method": "POST",
@@ -187,18 +497,24 @@ def test_extension_http_fallback_requires_registered_extension_and_excludes_cook
             {
                 "url": "https://example.org/video.mp4",
                 "title": "Video",
-                "referer": "https://example.org/watch",
+                "referer": "https://example.org/watch?token=abc",
+                "page_url": "https://example.org/watch?token=abc",
+                "user_agent": "Browser/1.0",
+                "is_manifest": True,
             }
         )
         connection.request(
             "POST",
-            "/api/intercept",
+            "/api/confirm",
             body=payload,
             headers={**headers, "Content-Type": "application/json"},
         )
         response = connection.getresponse()
         assert response.status == 200
         assert json.loads(response.read())["status"] == "confirmation_accepted"
+        assert confirmation_request["referer"] == "https://example.org/watch?token=abc"
+        assert confirmation_request["user_agent"] == "Browser/1.0"
+        assert confirmation_request["is_manifest"] is True
 
         payload_with_cookie = json.dumps(
             {"url": "https://example.org/video.mp4", "cookies": "secret"}
@@ -217,6 +533,73 @@ def test_extension_http_fallback_requires_registered_extension_and_excludes_cook
         thread.join(timeout=2)
 
 
+def test_authenticated_wake_and_confirm_probes_dispatch_to_existing_gui(
+    tmp_path, monkeypatch
+):
+    import omnipull.core.ipc_server as ipc_server
+    from omnipull.gui.app import _wake_existing_instance
+
+    monkeypatch.setattr(ipc_server, "validate_download_url", lambda value: value)
+    focus_requests = []
+    confirmation_requests = []
+    manager = QueueManager(str(tmp_path / "queue.sqlite3"), AppConfig())
+    server = RPCServer(
+        ("127.0.0.1", 0),
+        create_handler(
+            manager,
+            "single-instance-token",
+            focus_callback=lambda: focus_requests.append(True),
+            confirm_callback=confirmation_requests.append,
+        ),
+    )
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    config = AppConfig(
+        rpc_host="127.0.0.1",
+        rpc_port=server.server_address[1],
+        rpc_token="single-instance-token",
+    )
+    try:
+        assert _wake_existing_instance(config)
+        assert focus_requests == [True]
+        request = {
+            "url": "https://example.org/video.mp4",
+            "title": "Sample video",
+            "referer": "https://example.org/watch?id=2",
+        }
+        assert _wake_existing_instance(config, request)
+        assert len(confirmation_requests) == 1
+        assert confirmation_requests[0]["url"] == request["url"]
+        assert confirmation_requests[0]["referer"] == request["referer"]
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2)
+
+
+def test_wake_probe_treats_legacy_omnipull_rpc_as_existing_instance(tmp_path):
+    from omnipull.gui.app import _wake_existing_instance
+
+    manager = QueueManager(str(tmp_path / "queue.sqlite3"), AppConfig())
+    server = RPCServer(
+        ("127.0.0.1", 0),
+        create_handler(manager, "legacy-token"),
+    )
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    config = AppConfig(
+        rpc_host="127.0.0.1",
+        rpc_port=server.server_address[1],
+        rpc_token="legacy-token",
+    )
+    try:
+        assert _wake_existing_instance(config)
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2)
+
+
 def test_queue_persists_confirmation_and_schedule_metadata(tmp_path, monkeypatch):
     monkeypatch.setattr("omnipull.core.queue_manager.validate_download_url", lambda value: value)
     config = AppConfig(database_path=str(tmp_path / "queue.sqlite3"), download_directory=str(tmp_path / "downloads"))
@@ -227,6 +610,8 @@ def test_queue_persists_confirmation_and_schedule_metadata(tmp_path, monkeypatch
         filename="song.m4a",
         format_profile="Audio Only M4A",
         referer="https://example.org",
+        user_agent="Browser/1.0",
+        is_manifest=True,
         size_bytes=4096,
         resume_supported=True,
         scheduled_at=scheduled_at,
@@ -236,6 +621,8 @@ def test_queue_persists_confirmation_and_schedule_metadata(tmp_path, monkeypatch
     assert item["filename"] == "song.m4a"
     assert item["format_profile"] == "Audio Only M4A"
     assert item["referer"] == "https://example.org"
+    assert item["user_agent"] == "Browser/1.0"
+    assert item["is_manifest"] == 1
     assert item["size_bytes"] == 4096
     assert item["resume_supported"] == 1
     assert item["scheduled_at"] == scheduled_at + 60

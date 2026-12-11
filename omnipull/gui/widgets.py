@@ -2,19 +2,37 @@
 
 from __future__ import annotations
 
+import threading
+import urllib.error
 from collections import deque
+from dataclasses import fields, replace
 from typing import Callable
+from urllib.parse import unquote, urlsplit
 
-from PySide6.QtCore import QByteArray, Qt
+from PySide6.QtCore import QByteArray, QObject, QThread, Qt, Signal
 from PySide6.QtGui import QColor, QLinearGradient, QPainter, QPainterPath, QPen, QPixmap
 from PySide6.QtSvg import QSvgRenderer
 from PySide6.QtWidgets import (
-    QDialog, QDialogButtonBox, QFormLayout, QFrame, QHBoxLayout, QLabel,
-    QLineEdit, QListWidget, QProgressBar, QPushButton, QSpinBox,
-    QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget,
+    QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFormLayout, QFrame,
+    QHBoxLayout, QLabel, QLineEdit, QListWidget, QMessageBox, QProgressBar,
+    QPushButton, QSpinBox, QTabWidget, QTableWidget, QTableWidgetItem,
+    QVBoxLayout, QWidget,
 )
 
+from omnipull.core.config import AppConfig, ConfigStore
+from omnipull.core.engines import build_url_opener
 from omnipull.core.i18n import I18nManager
+
+_ACTIVE_PROXY_TESTS: set["ProxyTestWorker"] = set()
+_PROXY_TESTS_LOCK = threading.Lock()
+
+
+def stop_active_proxy_tests() -> None:
+    with _PROXY_TESTS_LOCK:
+        workers = tuple(_ACTIVE_PROXY_TESTS)
+    for worker in workers:
+        worker.wait()
+from omnipull.core.postprocess import checksum
 
 VECTOR_PATHS = {
     "add": '<path d="M12 5v14M5 12h14"/>',
@@ -130,7 +148,10 @@ class ConnectionThreadsTable(QTableWidget):
             f"{speed / (1024 * 1024):.1f} MiB/s",
         )
         for column, value in enumerate(values):
-            item = self.item(index, column) or QTableWidgetItem()
+            item = self.item(index, column)
+            if item is None:
+                item = QTableWidgetItem()
+                self.setItem(index, column, item)
             item.setText(value)
             if column == 1:
                 item.setData(Qt.ItemDataRole.UserRole, state)
@@ -142,7 +163,6 @@ class ConnectionThreadsTable(QTableWidget):
                     "paused": "#A8A29E",
                 }.get(state, "#78716C")
                 item.setForeground(QColor(color))
-            self.setItem(index, column, item)
 
 
 class EngineStatusBadge(QLabel):
@@ -272,21 +292,58 @@ class BatchGrabberDialog(QDialog):
         return [self.links.item(i).text() for i in range(self.links.count())]
 
 
+class ChecksumDialog(QDialog):
+    def __init__(
+        self, path: str, parent: QWidget | None = None, i18n: I18nManager | None = None
+    ) -> None:
+        super().__init__(parent)
+        self.i18n = i18n or I18nManager()
+        self.setWindowTitle(self.i18n.t("dialogs.checksum.title"))
+        self.setMinimumWidth(560)
+        layout = QVBoxLayout(self)
+        self.path_label = QLabel(path)
+        self.path_label.setWordWrap(True)
+        self.path_label.setObjectName("mutedLabel")
+        layout.addWidget(self.path_label)
+        form = QFormLayout()
+        self.sha256 = QLineEdit(checksum(path, "sha256"))
+        self.sha256.setReadOnly(True)
+        self.md5 = QLineEdit(checksum(path, "md5"))
+        self.md5.setReadOnly(True)
+        form.addRow(QLabel(self.i18n.t("dialogs.checksum.sha256")), self.sha256)
+        form.addRow(QLabel(self.i18n.t("dialogs.checksum.md5")), self.md5)
+        layout.addLayout(form)
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Close)
+        buttons.rejected.connect(self.reject)
+        buttons.accepted.connect(self.accept)
+        buttons.button(QDialogButtonBox.StandardButton.Close).setText(
+            self.i18n.t("common.close")
+        )
+        layout.addWidget(buttons)
+
+
 class SettingsDialog(QDialog):
     def __init__(
         self,
         directory: str,
         segments: int,
         save: Callable[[str, int], None],
-        parent=None,
+        parent: QWidget | None = None,
         i18n: I18nManager | None = None,
         register_browser: Callable[[], None] | None = None,
+        config: AppConfig | None = None,
     ) -> None:
         super().__init__(parent)
         self.i18n = i18n or I18nManager()
         self.save_callback = save
         self.register_browser_callback = register_browser
-        layout = QFormLayout(self)
+        self.config = config
+        self._original_config = replace(config) if config is not None else None
+        layout = QVBoxLayout(self)
+        self.tabs = QTabWidget()
+        layout.addWidget(self.tabs)
+        general = QWidget()
+        general_layout = QFormLayout(general)
         self.directory = QLineEdit(directory)
         self.segments = QSpinBox()
         self.segments.setRange(1, 32)
@@ -296,21 +353,114 @@ class SettingsDialog(QDialog):
         self.register_browser_button = QPushButton()
         if register_browser:
             self.register_browser_button.clicked.connect(register_browser)
-        layout.addRow(self.directory_label, self.directory)
-        layout.addRow(self.segments_label, self.segments)
+        general_layout.addRow(self.directory_label, self.directory)
+        general_layout.addRow(self.segments_label, self.segments)
         if register_browser:
-            layout.addRow(self.register_browser_button)
+            general_layout.addRow(self.register_browser_button)
+        self.tabs.addTab(general, "")
+
+        network = QWidget()
+        network_layout = QFormLayout(network)
+        config = config or AppConfig()
+        configured_proxy = config.get_proxy_url()
+        parsed_proxy = urlsplit(configured_proxy or "")
+        legacy_proxy_enabled = bool(configured_proxy) and not config.proxy_enabled
+        self.proxy_enabled = QCheckBox()
+        self.proxy_enabled.setChecked(config.proxy_enabled or legacy_proxy_enabled)
+        self.proxy_type = QComboBox()
+        self.proxy_type.addItem("HTTP(S)", "http")
+        self.proxy_type.addItem("HTTPS", "https")
+        self.proxy_type.addItem("SOCKS5", "socks5")
+        self.proxy_type.addItem("SOCKS5 (remote DNS)", "socks5h")
+        proxy_type = (
+            parsed_proxy.scheme.lower()
+            if legacy_proxy_enabled and parsed_proxy.scheme
+            else config.proxy_type
+        )
+        self.proxy_type.setCurrentIndex(max(0, self.proxy_type.findData(proxy_type)))
+        self.proxy_host = QLineEdit(
+            parsed_proxy.hostname
+            if legacy_proxy_enabled and parsed_proxy.hostname
+            else config.proxy_host
+        )
+        self.proxy_port = QSpinBox()
+        self.proxy_port.setRange(1, 65535)
+        self.proxy_port.setValue(
+            parsed_proxy.port
+            if legacy_proxy_enabled and parsed_proxy.port
+            else 1080
+            if legacy_proxy_enabled and parsed_proxy.scheme.lower().startswith("socks")
+            else 443
+            if legacy_proxy_enabled and parsed_proxy.scheme.lower() == "https"
+            else 80
+            if legacy_proxy_enabled and parsed_proxy.scheme.lower() == "http"
+            else config.proxy_port
+        )
+        self.proxy_username = QLineEdit(
+            unquote(parsed_proxy.username)
+            if legacy_proxy_enabled and parsed_proxy.username
+            else config.proxy_username
+        )
+        self.proxy_username.setEchoMode(QLineEdit.EchoMode.Password)
+        self.proxy_password = QLineEdit(
+            unquote(parsed_proxy.password)
+            if legacy_proxy_enabled and parsed_proxy.password
+            else config.proxy_password
+        )
+        self.proxy_password.setEchoMode(QLineEdit.EchoMode.Password)
+        self.proxy_type_label = QLabel()
+        self.proxy_host_label = QLabel()
+        self.proxy_port_label = QLabel()
+        self.proxy_username_label = QLabel()
+        self.proxy_password_label = QLabel()
+        self.proxy_status = QLabel()
+        self.proxy_test_button = QPushButton()
+        self.proxy_test_button.clicked.connect(self._test_proxy)
+        network_layout.addRow(self.proxy_enabled)
+        network_layout.addRow(self.proxy_type_label, self.proxy_type)
+        network_layout.addRow(self.proxy_host_label, self.proxy_host)
+        network_layout.addRow(self.proxy_port_label, self.proxy_port)
+        network_layout.addRow(self.proxy_username_label, self.proxy_username)
+        network_layout.addRow(self.proxy_password_label, self.proxy_password)
+        test_row = QHBoxLayout()
+        test_row.addWidget(self.proxy_test_button)
+        test_row.addWidget(self.proxy_status, 1)
+        network_layout.addRow(test_row)
+        self.tabs.addTab(network, "")
+        self._proxy_fields = (
+            self.proxy_type, self.proxy_host, self.proxy_port,
+            self.proxy_username, self.proxy_password,
+        )
+        self.proxy_enabled.toggled.connect(self._set_proxy_fields_enabled)
+        self._set_proxy_fields_enabled(self.proxy_enabled.isChecked())
         buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Cancel | QDialogButtonBox.StandardButton.Save)
         self.buttons = buttons
         buttons.accepted.connect(self._save)
         buttons.rejected.connect(self.reject)
-        layout.addRow(buttons)
+        layout.addWidget(buttons)
         self.retranslate_ui()
 
     def retranslate_ui(self) -> None:
         self.setWindowTitle(self.i18n.t("widgets.settings_title"))
+        self.tabs.setTabText(0, self.i18n.t("widgets.settings_general"))
+        self.tabs.setTabText(1, self.i18n.t("widgets.settings_network"))
         self.directory_label.setText(self.i18n.t("widgets.download_directory"))
         self.segments_label.setText(self.i18n.t("widgets.max_segments"))
+        self.proxy_enabled.setText(self.i18n.t("widgets.proxy_enabled"))
+        self.proxy_type_label.setText(self.i18n.t("widgets.proxy_type"))
+        self.proxy_host_label.setText(self.i18n.t("widgets.proxy_host_label"))
+        self.proxy_port_label.setText(self.i18n.t("widgets.proxy_port_label"))
+        self.proxy_username_label.setText(self.i18n.t("widgets.proxy_username_label"))
+        self.proxy_password_label.setText(self.i18n.t("widgets.proxy_password_label"))
+        self.proxy_type.setItemText(0, self.i18n.t("widgets.proxy_http"))
+        self.proxy_type.setItemText(1, self.i18n.t("widgets.proxy_https"))
+        self.proxy_type.setItemText(2, self.i18n.t("widgets.proxy_socks5"))
+        self.proxy_type.setItemText(3, self.i18n.t("widgets.proxy_socks5h"))
+        self.proxy_host.setPlaceholderText(self.i18n.t("widgets.proxy_host"))
+        self.proxy_port.setToolTip(self.i18n.t("widgets.proxy_port"))
+        self.proxy_username.setPlaceholderText(self.i18n.t("widgets.proxy_username"))
+        self.proxy_password.setPlaceholderText(self.i18n.t("widgets.proxy_password"))
+        self.proxy_test_button.setText(self.i18n.t("widgets.proxy_test"))
         if self.register_browser_callback:
             self.register_browser_button.setText(self.i18n.t("widgets.register_browser"))
         self.buttons.button(QDialogButtonBox.StandardButton.Cancel).setText(
@@ -321,6 +471,125 @@ class SettingsDialog(QDialog):
         )
 
     def _save(self) -> None:
-        self.save_callback(self.directory.text(), self.segments.value())
+        if self.config is None:
+            candidate = None
+        else:
+            candidate = replace(
+                self.config,
+                proxy_enabled=self.proxy_enabled.isChecked(),
+                proxy_type=str(self.proxy_type.currentData()),
+                proxy_host=self.proxy_host.text().strip(),
+                proxy_port=self.proxy_port.value(),
+                proxy_username=self.proxy_username.text(),
+                proxy_password=self.proxy_password.text(),
+                proxy=None,
+                tor_proxy=None,
+                use_tor=False,
+            )
+            try:
+                ConfigStore.validate(candidate)
+            except ValueError as exc:
+                QMessageBox.warning(
+                    self, self.i18n.t("widgets.settings_title"), str(exc)
+                )
+                self.tabs.setCurrentIndex(1)
+                return
+        try:
+            if candidate is not None and self.config is not None:
+                self.config.proxy_enabled = candidate.proxy_enabled
+                self.config.proxy_type = candidate.proxy_type
+                self.config.proxy_host = candidate.proxy_host
+                self.config.proxy_port = candidate.proxy_port
+                self.config.proxy_username = candidate.proxy_username
+                self.config.proxy_password = candidate.proxy_password
+                self.config.proxy = None
+                self.config.tor_proxy = None
+                self.config.use_tor = False
+            self.save_callback(self.directory.text(), self.segments.value())
+        except (OSError, ValueError) as exc:
+            if self.config is not None and self._original_config is not None:
+                for field in fields(self.config):
+                    setattr(
+                        self.config,
+                        field.name,
+                        getattr(self._original_config, field.name),
+                    )
+            QMessageBox.warning(
+                self, self.i18n.t("widgets.settings_title"), str(exc)
+            )
+            return
         self.accept()
+
+    def _set_proxy_fields_enabled(self, enabled: bool) -> None:
+        for field in self._proxy_fields:
+            field.setEnabled(enabled)
+        self.proxy_test_button.setEnabled(enabled)
+
+    def _test_proxy(self) -> None:
+        if not self.config:
+            return
+        candidate = replace(
+            self.config,
+            proxy_enabled=True,
+            proxy_type=str(self.proxy_type.currentData()),
+            proxy_host=self.proxy_host.text().strip(),
+            proxy_port=self.proxy_port.value(),
+            proxy_username=self.proxy_username.text(),
+            proxy_password=self.proxy_password.text(),
+        )
+        try:
+            ConfigStore.validate(candidate)
+        except ValueError as exc:
+            self.proxy_status.setText(str(exc))
+            return
+        proxy_url = candidate.get_proxy_url()
+        if not proxy_url:
+            self.proxy_status.setText(self.i18n.t("widgets.proxy_test_failed"))
+            return
+        self.proxy_test_button.setEnabled(False)
+        self.proxy_status.setText(self.i18n.t("widgets.proxy_testing"))
+        self._proxy_test_worker = ProxyTestWorker(proxy_url)
+        self._proxy_test_worker.result_ready.connect(self._proxy_test_finished)
+        self._proxy_test_worker.finished.connect(
+            lambda worker=self._proxy_test_worker: _discard_proxy_test(worker)
+        )
+        with _PROXY_TESTS_LOCK:
+            _ACTIVE_PROXY_TESTS.add(self._proxy_test_worker)
+        self._proxy_test_worker.start()
+
+    def _proxy_test_finished(self, success: bool, result: str) -> None:
+        self.proxy_test_button.setEnabled(self.proxy_enabled.isChecked())
+        self.proxy_status.setText(result)
+        if not success:
+            QMessageBox.warning(
+                self, self.i18n.t("widgets.proxy_test"), result
+            )
+
+
+class ProxyTestWorker(QThread):
+    result_ready = Signal(bool, str)
+
+    def __init__(self, proxy_url: str, parent: QObject | None = None) -> None:
+        super().__init__(parent)
+        self.proxy_url = proxy_url
+
+    def run(self) -> None:
+        try:
+            opener = build_url_opener(self.proxy_url)
+            with opener.open("https://api.ipify.org", timeout=8) as response:
+                address = response.read(256).decode("ascii", "replace").strip()
+            if not address:
+                raise OSError("Proxy returned an empty address")
+            self.result_ready.emit(True, address)
+        except (
+            OSError, RuntimeError, ValueError, urllib.error.URLError, TimeoutError
+        ) as exc:
+            self.result_ready.emit(
+                False, str(exc).replace(self.proxy_url, "configured proxy")
+            )
+
+
+def _discard_proxy_test(worker: ProxyTestWorker) -> None:
+    with _PROXY_TESTS_LOCK:
+        _ACTIVE_PROXY_TESTS.discard(worker)
 
