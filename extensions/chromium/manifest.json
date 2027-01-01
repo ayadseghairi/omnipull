@@ -4,7 +4,7 @@
   "version": "1.1.0",
   "description": "Send links and detected media streams to your local OmniPull queue.",
   "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAtZ7W9MAMs0M+WDYqfd3BQma7pz6FFPPpSsDQpcoTzEDF4zbQT2mE+l6kYwBumEEjBMC5+po964K6O5eqsafLhNGK/TKQlIo0przctrwbpGunKGAw32jXKosUZSOtm21l3Cr9GAexdvmDd4TmjXb4P3LGtK8gIsQ9i2s7NuHKthIe3kDCTzUPoV4sW2aKs6d8uaxFFzxGXCDj8ZOF0gR851FynLwcskbtg3Fv5ssTSMIPaE8DVo1QM2OhhyCDKYUl38KFbWPiu7qN38h+LOKCaykalIwBZcig8BaxY4J32go07iqFrXV/k2adr4X901SLw49/x5MKuyzGS9UN3Flj8QIDAQAB",
-  "permissions": ["storage", "contextMenus", "downloads", "downloads.ui", "nativeMessaging", "webRequest", "activeTab", "clipboardWrite"],
+  "permissions": ["storage", "contextMenus", "downloads", "downloads.ui", "nativeMessaging", "webRequest"],
   "host_permissions": ["http://*/*", "https://*/*"],
   "content_scripts": [
     {

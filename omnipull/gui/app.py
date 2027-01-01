@@ -19,7 +19,7 @@ from datetime import datetime
 from pathlib import Path
 
 from PySide6.QtCore import QDateTime, QThread, QTimer, Qt, Signal, QUrl, QPoint, QModelIndex
-from PySide6.QtGui import QAction, QDesktopServices, QIcon, QKeySequence
+from PySide6.QtGui import QCursor, QAction, QDesktopServices, QIcon, QKeySequence
 from PySide6.QtWidgets import (
     QApplication, QDateTimeEdit, QDialog, QDialogButtonBox, QFrame, QHBoxLayout,
     QHeaderView, QMenu,
@@ -431,7 +431,7 @@ class OmniPullWindow(QMainWindow):
         self.table_stack.addWidget(self.download_table)
         self.empty_state = EmptyState(self.i18n)
         self.empty_state.paste_requested.connect(self._paste_clipboard)
-        self.empty_state.extension_requested.connect(self.open_extension_folder)
+        self.empty_state.extension_requested.connect(self.show_extension_menu)
         self.table_stack.addWidget(self.empty_state)
         center_layout.addWidget(self.table_stack)
         workspace.addWidget(center)
@@ -1443,6 +1443,7 @@ class OmniPullWindow(QMainWindow):
             self,
             i18n=self.i18n,
             register_browser=self.register_browser_extension,
+            install_extension=self.show_extension_menu,
             config=self.config,
         )
         dialog.exec()
@@ -1512,6 +1513,22 @@ class OmniPullWindow(QMainWindow):
         text = self.clipboard.text().strip()
         if text:
             self.confirm_download({"url": text})
+
+    def show_extension_menu(self) -> None:
+        menu = QMenu(self)
+        firefox = menu.addAction(self.i18n.t("empty.extension_firefox"))
+        firefox.triggered.connect(self.open_firefox_addon)
+        chromium = menu.addAction(self.i18n.t("empty.extension_chromium"))
+        chromium.triggered.connect(self.open_extension_folder)
+        menu.exec(QCursor.pos())
+
+    def open_firefox_addon(self) -> None:
+        from omnipull.core.native_host import FIREFOX_ADDON_URL
+
+        if not QDesktopServices.openUrl(QUrl(FIREFOX_ADDON_URL)):
+            QMessageBox.warning(
+                self, self.i18n.t("empty.browser_extension"), FIREFOX_ADDON_URL
+            )
 
     def open_extension_folder(self) -> None:
         data_home = Path(

@@ -18,6 +18,8 @@ from .config import config_directory
 
 CHROME_EXTENSION_ID = "abfemncgkgieoafaedcgdjlgaalmaied"
 FIREFOX_EXTENSION_ID = "omnipull@ayadseghairi.github.com"
+# Without a locale, Mozilla redirects to the visitor's language.
+FIREFOX_ADDON_URL = "https://addons.mozilla.org/firefox/addon/omnipull-download-companion/"
 HOST_NAME = "com.ayadseghairi.omnipull"
 CHROME_ID_PATTERN = re.compile(r"^[a-p]{32}$")
 

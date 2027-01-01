@@ -322,6 +322,7 @@ class SettingsDialog(QDialog):
         parent: QWidget | None = None,
         i18n: I18nManager | None = None,
         register_browser: Callable[[], None] | None = None,
+        install_extension: Callable[[], None] | None = None,
         config: AppConfig | None = None,
     ) -> None:
         super().__init__(parent)
@@ -361,6 +362,10 @@ class SettingsDialog(QDialog):
         general_layout.addRow(self.concurrent_label, self.concurrent)
         general_layout.addRow(self.speed_limit_label, self.speed_limit)
         general_layout.addRow(self.sponsorblock)
+        self.install_extension_button = QPushButton()
+        if install_extension:
+            self.install_extension_button.clicked.connect(install_extension)
+            general_layout.addRow(self.install_extension_button)
         if register_browser:
             general_layout.addRow(self.register_browser_button)
         self.tabs.addTab(general, "")
@@ -471,6 +476,7 @@ class SettingsDialog(QDialog):
         self.proxy_username.setPlaceholderText(self.i18n.t("widgets.proxy_username"))
         self.proxy_password.setPlaceholderText(self.i18n.t("widgets.proxy_password"))
         self.proxy_test_button.setText(self.i18n.t("widgets.proxy_test"))
+        self.install_extension_button.setText(self.i18n.t("widgets.install_extension"))
         if self.register_browser_callback:
             self.register_browser_button.setText(self.i18n.t("widgets.register_browser"))
         self.buttons.button(QDialogButtonBox.StandardButton.Cancel).setText(

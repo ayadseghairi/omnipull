@@ -115,9 +115,11 @@ Install optional media engines separately using their official project instructi
 
 ### Browser extensions
 
-Load `extensions/chromium` as an unpacked extension in Chromium, Brave, or Edge, or load `extensions/firefox` temporarily/permanently in Firefox. The Linux installer registers the Native Messaging host. Choosing a link or detected stream opens a confirmation dialog where the filename, format, category, destination, and start/queue action can be reviewed. Optional browser-download interception is off by default; when enabled, the browser transfer is canceled once OmniPull opens its dialog (canceling the dialog cancels the download), and resumes in the browser if OmniPull cannot be reached.
+**Firefox (140 or newer):** install [OmniPull — Download Companion](https://addons.mozilla.org/firefox/addon/omnipull-download-companion/) from Mozilla Add-ons.
 
-The Linux installer copies both extension bundles to `$XDG_DATA_HOME/omnipull/extensions` (or `~/.local/share/omnipull/extensions` when unset); the GUI's **Browser extension** action opens that installed directory.
+**Chromium, Brave, Edge:** load `extensions/chromium` as an unpacked extension. The Linux installer registers the Native Messaging host. Choosing a link or detected stream opens a confirmation dialog where the filename, format, category, destination, and start/queue action can be reviewed. Optional browser-download interception is off by default; when enabled, the browser transfer is canceled once OmniPull opens its dialog (canceling the dialog cancels the download), and resumes in the browser if OmniPull cannot be reached.
+
+The Linux installer copies both extension bundles to `$XDG_DATA_HOME/omnipull/extensions` (or `~/.local/share/omnipull/extensions` when unset); the GUI's **Browser extension** action offers the Mozilla Add-ons page or that installed directory.
 
 The Chromium manifest includes a pinned public key, so unpacked installs always use extension ID `abfemncgkgieoafaedcgdjlgaalmaied`; the Linux installer registers that ID automatically. If you install the extension manually and need native messaging, run `omnipull --register-browser abfemncgkgieoafaedcgdjlgaalmaied`, then restart the browser. The GUI Settings dialog also provides a registration button.
 
@@ -197,7 +199,7 @@ omnipull run
 omnipull-gui
 ```
 
-يتطلب المشروع Python 3.10 أو أحدث. تثبّت أدوات الوسائط الخارجية اختيارياً وبشكل منفصل. حمّل مجلد الإضافة المناسب كإضافة غير مضغوطة في Chromium/Brave/Edge أو Firefox؛ يقوم المثبّت بتسجيل Native Messaging على Linux. لا ترسل الإضافات ملفات تعريف الارتباط أو كلمات المرور إلى OmniPull.
+يتطلب المشروع Python 3.10 أو أحدث. تثبّت أدوات الوسائط الخارجية اختيارياً وبشكل منفصل. ثبّت إضافة Firefox من [متجر Mozilla](https://addons.mozilla.org/firefox/addon/omnipull-download-companion/)، أو حمّل مجلد `extensions/chromium` كإضافة غير مضغوطة في Chromium/Brave/Edge؛ يقوم المثبّت بتسجيل Native Messaging على Linux. لا ترسل الإضافات ملفات تعريف الارتباط أو كلمات المرور إلى OmniPull.
 
 يرفض التحقق الافتراضي عناوين localhost والشبكات الخاصة، ويقبل روابط HTTP وHTTPS العامة فقط. استخدم البرنامج للروابط التي تملك حق تنزيلها، والتزم بشروط المواقع والقوانين المعمول بها. راجع الأقسام الإنجليزية أعلاه لمزيد من التفاصيل والخيارات.
 
