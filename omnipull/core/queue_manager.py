@@ -542,50 +542,45 @@ class QueueManager:
                 last_statuses[0] = statuses
             self._persist_transfer_state(identifier, state)
 
+        cells_lock = threading.Lock()
+        cells = _decode_chunk_map(task.get("chunk_map", "[]"))
+        cell_count = max(16, min(32, len(cells)))
+        derive_cells = [False]
+
+        def update_cell(index: int, *state: Any) -> None:
+            cell = dict(zip(("status", "received", "total", "speed", "verified"), state))
+            with cells_lock:
+                while len(cells) <= index:
+                    cells.append(
+                        {"status": "pending", "received": 0, "total": 0, "speed": 0.0, "verified": False}
+                    )
+                if cells[index] == cell:
+                    return
+                cells[index] = cell
+            if chunk_progress:
+                chunk_progress(identifier, index, *state)
+
         def report_progress(received: int, total: int, speed: float) -> None:
             if progress:
                 progress(identifier, received, total, speed)
+            if derive_cells[0]:
+                for index, state in enumerate(_progress_cells(received, total, speed, cell_count)):
+                    update_cell(index, *state)
+            with cells_lock:
+                snapshot = [dict(cell) for cell in cells]
             persist_state({
                 "bytes_received": received,
                 "total_bytes": total,
                 "speed_bytes": int(speed),
                 "segment_count": task.get("segment_count", self.config.max_segments),
                 **validators,
-                "chunk_map": _decode_chunk_map(task.get("chunk_map", "[]")),
+                "chunk_map": snapshot,
             })
 
-        chunks_lock = threading.Lock()
-        chunk_states = _decode_chunk_map(task.get("chunk_map", "[]"))
-
-        def report_chunk(
-            index: int, status: str, received: int, total: int, speed: float, verified: bool
-        ) -> None:
-            with chunks_lock:
-                while len(chunk_states) <= index:
-                    chunk_states.append(
-                        {"status": "pending", "received": 0, "total": 0, "speed": 0.0, "verified": False}
-                    )
-                chunk_states[index] = {
-                    "status": status, "received": received, "total": total,
-                    "speed": speed, "verified": verified,
-                }
-                snapshot = [dict(chunk) for chunk in chunk_states]
-            state = {
-                "chunk_map": snapshot,
-                "segment_count": len(snapshot),
-                "bytes_received": sum(int(chunk.get("received", 0)) for chunk in snapshot),
-                "total_bytes": sum(int(chunk.get("total", 0)) for chunk in snapshot),
-                "speed_bytes": int(sum(float(chunk.get("speed", 0)) for chunk in snapshot)),
-                **validators,
-            }
-            persist_state(state)
-            if chunk_progress:
-                chunk_progress(identifier, index, status, received, total, speed, verified)
-
-        def forward_chunk(*state: Any) -> None:
-            # The built-in engine already persists its complete state.
-            if chunk_progress:
-                chunk_progress(identifier, *state)
+        def forward_progress(*state: Any) -> None:
+            # The built-in engine persists its complete state itself.
+            if progress:
+                progress(identifier, *state)
 
         watcher = asyncio.create_task(self._watch_external_pause(identifier, control))
         try:
@@ -642,8 +637,8 @@ class QueueManager:
                             proxy=proxy_url,
                             headers=http_headers,
                             speed_limit=self.config.speed_limit_bytes,
-                            progress=report_progress,
-                            chunk_progress=forward_chunk,
+                            progress=forward_progress,
+                            chunk_progress=update_cell,
                             state_callback=persist_http_state,
                             prefer_remote_name=bool(task.get("filename_auto")),
                             mirrors=mirrors,
@@ -656,6 +651,10 @@ class QueueManager:
                             control=control,
                         )
                     elif self.engines.available(candidate):
+                        # Only aria2 reports real pieces; show the others' total progress.
+                        derive_cells[0] = candidate != "aria2c"
+                        if derive_cells[0]:
+                            report_progress(0, 0, 0.0)
                         result = await self.engines.download(
                             candidate,
                             task["url"],
@@ -673,7 +672,7 @@ class QueueManager:
                             sponsorblock=self.config.sponsorblock,
                             control=control,
                             progress=report_progress,
-                            chunk_progress=report_chunk,
+                            chunk_progress=update_cell,
                         )
                     else:
                         failures.append(f"{candidate}: executable not installed")
@@ -707,11 +706,14 @@ class QueueManager:
                 size = sum(path.stat().st_size for path in result.rglob("*") if path.is_file())
             else:
                 size = result.stat().st_size if result.is_file() else task.get("total_bytes", 0)
+            for index, state in enumerate(_progress_cells(size, size, 0.0, cell_count)):
+                update_cell(index, *state)
             with self._connect() as db:
                 db.execute(
                     """UPDATE downloads SET status='completed',filename=?,total_bytes=?,
-                       size_bytes=?,bytes_received=?,speed_bytes=0,error=NULL,updated_at=? WHERE id=?""",
-                    (filename, size, size, size, time.time(), identifier),
+                       size_bytes=?,bytes_received=?,speed_bytes=0,error=NULL,chunk_map=?,
+                       updated_at=? WHERE id=?""",
+                    (filename, size, size, size, json.dumps(cells), time.time(), identifier),
                 )
                 db.execute(
                     "UPDATE seen_urls SET action='completed',updated_at=? WHERE url_hash=?",
@@ -850,6 +852,24 @@ def _replace_abandoned_aria2_file(wanted: Path, result: Path) -> Path:
     control.unlink(missing_ok=True)
     result.replace(wanted)
     return wanted
+
+
+def _progress_cells(
+    received: int, total: int, speed: float, count: int
+) -> list[tuple[str, int, int, float, bool]]:
+    """Spread one sequential transfer over equal cells."""
+    finished = received >= total and (total > 0 or received > 0)
+    result = []
+    for index in range(count):
+        first, last = total * index // count, total * (index + 1) // count
+        done = min(max(received - first, 0), last - first)
+        if finished or (total and done == last - first):
+            result.append(("completed", last - first, last - first, 0.0, True))
+        elif done or (first <= received < last) or (not total and index == 0):
+            result.append(("downloading", done, last - first, speed, False))
+        else:
+            result.append(("pending", 0, last - first, 0.0, False))
+    return result
 
 
 def _decode_chunk_map(value: str | list | None) -> list[dict]:

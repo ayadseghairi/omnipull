@@ -247,6 +247,7 @@ class OmniPullWindow(QMainWindow):
         self._speed_history: dict[str, list[float]] = {}
         self._row_for_id: dict[str, int] = {}
         self._started_ids: set[str] = set()
+        self._inspected_id: str | None = None
         self._removing_ids: set[str] = set()
         self._search_worker: YouTubeSearchWorker | None = None
         self._table_signature: list[tuple] = []
@@ -572,6 +573,7 @@ class OmniPullWindow(QMainWindow):
             self.refresh()
 
     def refresh(self) -> None:
+        selected = self._selected_id()
         downloads = self.manager.list()
         self._table_signature = self._signature(downloads)
         self._refresh_categories(downloads)
@@ -630,11 +632,19 @@ class OmniPullWindow(QMainWindow):
         self.table_stack.setCurrentWidget(self.empty_state if not visible else self.download_table)
         if not visible:
             self.selected_label.setText(self.i18n.t("inspector.none_selected"))
+        # Rows move when items are added or removed; keep showing the same item.
+        self._select_id(selected)
+        self._selection_changed()
 
     def _select_row(self, row: int) -> None:
         # QTableWidget.selectRow() silently clears the selection in right-to-left
         # layouts when the columns do not fill the viewport.
         self.download_table.setCurrentCell(row, 0)
+
+    def _select_id(self, identifier: str | None) -> None:
+        row = self._row_for_id.get(identifier or "")
+        if row is not None:
+            self._select_row(row)
 
     def _selected_id(self) -> str | None:
         rows = self.download_table.selectionModel().selectedRows()
@@ -942,10 +952,7 @@ class OmniPullWindow(QMainWindow):
             )
 
     def _selection_changed(self) -> None:
-        identifier = self._selected_id()
-        if not identifier:
-            return
-        item = next((entry for entry in self.manager.list() if entry["id"] == identifier), None)
+        item = self._selected_item()
         if not item:
             return
         self.selected_label.setText(
@@ -953,29 +960,54 @@ class OmniPullWindow(QMainWindow):
         )
         self.speed_value.setText(f"{format_bytes(int(item.get('speed_bytes', 0)))}/s")
         self.speed_value.setToolTip(self.i18n.t("inspector.current_rate"))
-        chunk_map = item.get("chunk_map", "[]")
+        if item["id"] != self._inspected_id:
+            self._inspected_id = item["id"]
+            self.sparkline.set_history(self._speed_history.get(item["id"], []))
+        self._show_chunks(self._chunk_states(item))
+
+    def _chunk_states(self, item: dict) -> list[dict]:
         try:
-            states = json.loads(chunk_map) if isinstance(chunk_map, str) else chunk_map
+            states = json.loads(item.get("chunk_map") or "[]")
         except json.JSONDecodeError:
             states = []
-        if states:
-            self.chunk_grid.set_chunk_map(states)
-            for index, state in enumerate(states[: self.threads_table.rowCount()]):
-                self.threads_table.update_chunk(
-                    index,
-                    state.get("status", "pending"),
-                    int(state.get("received", 0)),
-                    int(state.get("total", 0)),
-                    float(state.get("speed", 0)),
-                )
-        else:
-            self.chunk_grid.reset(self._chunk_count)
+        states = states or [{} for _ in range(self._chunk_count)]
+        if item["status"] == "completed":
+            # Items finished by older versions never stored their cells.
+            size = int(item.get("total_bytes") or 0) // len(states)
+            return [
+                {"status": "completed", "received": size, "total": size, "verified": True}
+                for _ in states
+            ]
+        if item["status"] != "downloading":
+            idle = "failed" if item["status"] == "failed" else "paused"
+            return [
+                {**state, "speed": 0.0, "status": idle}
+                if state.get("status") in {"downloading", "connecting"} else state
+                for state in states
+            ]
+        return states
+
+    def _show_chunks(self, states: list[dict]) -> None:
+        self.chunk_grid.set_chunk_map(states)
+        self.threads_table.setRowCount(len(states))
+        for index, state in enumerate(states):
+            self.threads_table.update_chunk(
+                index,
+                state.get("status", "pending"),
+                int(state.get("received", 0)),
+                int(state.get("total", 0)),
+                float(state.get("speed", 0)),
+            )
 
     def _update_progress(self, identifier: str, received: int, total: int, speed: float) -> None:
         if identifier not in self._started_ids:
             # The item was queued when the table was drawn; show it as active now.
             self._started_ids.add(identifier)
+            selected = self._selected_item()
             self.refresh()
+            if not selected or selected["status"] != "downloading":
+                # Follow the running transfer unless another one is being watched.
+                self._select_id(identifier)
         self._speed_history.setdefault(identifier, []).append(speed)
         if len(self._speed_history[identifier]) > 72:
             self._speed_history[identifier].pop(0)
@@ -1008,10 +1040,11 @@ class OmniPullWindow(QMainWindow):
         speed: float,
         verified: bool,
     ) -> None:
-        row = self._row_for_id.get(identifier)
-        if row is not None:
-            self.download_table.item(row, 5).setText(str(self._chunk_count))
         if self._selected_id() == identifier:
+            if index >= self.chunk_grid.chunk_count:
+                item = self._selected_item()
+                if item:
+                    self._show_chunks(self._chunk_states(item))
             self.chunk_grid.update_chunk(
                 index, state, received=received, total=total, speed=speed, verified=verified
             )
@@ -1228,6 +1261,7 @@ class OmniPullWindow(QMainWindow):
             return None
         self.manager.mark_url_seen(url, "accepted")
         self.refresh()
+        self._select_id(identifier)
         if selection["action"] == "now" and scheduled_at is None:
             self.manager.request_start(identifier)
             self.start_queue()

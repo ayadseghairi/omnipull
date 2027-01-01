@@ -301,12 +301,14 @@ const calls = [], none = { addListener() {} };
 let created;
 const record = (name) => async () => { calls.push(name); };
 const api = {
-  storage: { local: { get: async () => ({ interceptDownloads: true }), set: async () => {} } },
+  storage: { onChanged: none,
+    local: { get: async () => ({ interceptDownloads: true }), set: async () => {} } },
   runtime: { id: "x", onInstalled: none, onMessage: none,
     sendNativeMessage: (_h, _m, done) => done ? done(reply) : Promise.resolve(reply) },
   contextMenus: { onClicked: none }, tabs: { onRemoved: none },
   webRequest: { onHeadersReceived: none, onCompleted: none },
-  downloads: { onCreated: { addListener(f) { created = f; } },
+  downloads: { onCreated: { addListener(f) { created = f; } }, onChanged: none,
+    erase: async () => {},
     pause: record("pause"), resume: record("resume"), cancel: record("cancel") }
 };
 const context = { chrome: api, URL, AbortController, setTimeout, clearTimeout, console,
@@ -323,6 +325,47 @@ created({ id: 1, url: "https://example.org/a.zip", filename: "" })
         capture_output=True, text=True, check=True, timeout=20,
     )
     assert json.loads(output.stdout) == expected
+
+
+@pytest.mark.skipif(not shutil.which("node"), reason="node is not installed")
+@pytest.mark.parametrize(
+    ("ok", "expected"),
+    [(True, ["ui:false", "cancel", "erase"]), (False, ["ui:false", "suggest", "ui:true"])],
+)
+def test_chromium_shows_no_download_window_for_handed_off_files(tmp_path, ok, expected):
+    harness = tmp_path / "ui.js"
+    harness.write_text(
+        """
+const fs = require("fs"), vm = require("vm");
+const ok = process.argv[3] === "true", calls = [], none = { addListener() {} }, kept = {};
+let determining;
+const reply = ok ? { ok, status: "confirmation_opened" } : { ok, error: "closed" };
+const api = {
+  storage: { onChanged: none, local: { get: async () => ({ interceptDownloads: true }) },
+    session: { get: async () => ({ ...kept }), set: async (value) => Object.assign(kept, value) } },
+  runtime: { id: "x", onInstalled: none, onMessage: none, sendNativeMessage: (_h, _m, done) => done(reply) },
+  contextMenus: { onClicked: none }, tabs: { onRemoved: none },
+  webRequest: { onHeadersReceived: none, onCompleted: none },
+  downloads: { onChanged: none, onDeterminingFilename: { addListener(f) { determining = f; } },
+    cancel: async () => { calls.push("cancel"); }, erase: async () => { calls.push("erase"); },
+    setUiOptions: async ({ enabled }) => { calls.push(`ui:${enabled}`); } }
+};
+vm.runInNewContext(fs.readFileSync(process.argv[2], "utf8"), { chrome: api, URL, AbortController,
+  setTimeout, clearTimeout, console, fetch: async () => ({ ok, json: async () => reply }) });
+setTimeout(() => {
+  const waits = determining({ id: 1, url: "https://example.org/a.zip", filename: "a.zip" },
+    () => calls.push("suggest"));
+  if (waits !== true) calls.push("browser did not wait");
+}, 20);
+setTimeout(() => console.log(JSON.stringify(calls)), 120);
+""",
+        encoding="utf-8",
+    )
+    output = subprocess.run(
+        ["node", str(harness), str(PROJECT / "extensions/chromium/background.js"), str(ok).lower()],
+        capture_output=True, text=True, check=True, timeout=20,
+    )
+    assert sorted(json.loads(output.stdout)) == sorted(expected)
 
 
 def test_start_now_leaves_later_items_waiting(site, manager):
@@ -417,11 +460,11 @@ const media = (name, frameId, firstFoundAt) => ({ url: `https://cdn.example/${na
   tabId: 7, frameId, firstFoundAt, foundAt: now, is_manifest: true, pageUrl: page });
 const detectedMedia = [media("ad", 0, now - 90000), media("first", 0, now - 60000),
   media("second", 0, now - 20000), media("framed", 4, now - 1000)];
-const api = { storage: { local: { get: async () => ({}), set: async () => {}, remove() {} },
+const api = { storage: { onChanged: none, local: { get: async () => ({}), set: async () => {}, remove() {} },
     session: { get: async () => ({ detectedMedia }), set: async () => {} } },
   runtime: { id: "x", onInstalled: none, onMessage: { addListener(f) { listener = f; } } },
   contextMenus: { onClicked: none }, tabs: { onRemoved: none },
-  webRequest: { onHeadersReceived: none, onCompleted: none }, downloads: { onCreated: none } };
+  webRequest: { onHeadersReceived: none, onCompleted: none }, downloads: { onCreated: none, onChanged: none } };
 vm.runInNewContext(fs.readFileSync(process.argv[2], "utf8"),
   { chrome: api, URL, console, setTimeout, clearTimeout, AbortController });
 const ask = (frameId, loadStartedAt) => new Promise((resolve) => {
@@ -594,3 +637,21 @@ def test_remote_dns_proxy_never_resolves_locally(tmp_path, monkeypatch):
 
 def test_sponsorblock_is_opt_in():
     assert AppConfig().sponsorblock is False
+
+
+def test_ytdlp_progress_keeps_rising_across_streams():
+    reports = []
+    parser = engines_module.YtDlpProgress(lambda *state: reports.append(state))
+    parser.feed(b"[youtube] x\n@omnipull 50 100 NA 10.5\n@omni")
+    parser.feed(b"pull 100 100 NA 10\n@omnipull 10 NA 40.7 NA\n@omnipull 40 40 NA 5\n")
+    assert reports == [(50, 100, 10.0), (100, 100, 10.0), (110, 140, 0.0), (140, 140, 5.0)]
+
+
+def test_torrent_pieces_map_to_cells():
+    cells = {}
+    engines_module._report_aria2_chunks(
+        {"numPieces": "4", "bitfield": "c0", "totalLength": "1600"},
+        lambda index, status, received, total, *_rest: cells.update({index: (status, received, total)}),
+    )
+    assert [cells[index][0] for index in range(16)] == ["completed"] * 8 + ["pending"] * 8
+    assert sum(size for _status, _received, size in cells.values()) == 1600

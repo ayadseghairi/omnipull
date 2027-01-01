@@ -223,6 +223,47 @@ class WebPageResponse(EngineError):
     """The URL is a web page; only a page-aware engine can help."""
 
 
+class YtDlpProgress:
+    """Turn yt-dlp's machine-readable progress into one total for all its streams."""
+
+    TEMPLATE = (
+        "download:@omnipull %(progress.downloaded_bytes)s %(progress.total_bytes)s "
+        "%(progress.total_bytes_estimate)s %(progress.speed)s"
+    )
+
+    def __init__(self, callback: ProgressCallback) -> None:
+        self.callback = callback
+        self._line = b""
+        self._finished = 0
+        self._received = 0
+
+    def feed(self, block: bytes) -> None:
+        *lines, self._line = (self._line + block).replace(b"\r", b"\n").split(b"\n")
+        for line in lines:
+            fields = line.decode("utf-8", "replace").split()
+            if len(fields) == 5 and fields[0] == "@omnipull":
+                self._report(*(_number(value) for value in fields[1:]))
+
+    def _report(self, received: int, total: int, estimate: int, speed: int) -> None:
+        if received < self._received:
+            # Video and audio arrive one after the other; keep counting upwards.
+            self._finished += self._received
+        self._received = received
+        known = total or estimate
+        self.callback(
+            self._finished + received,
+            self._finished + max(known, received) if known else 0,
+            float(speed),
+        )
+
+
+def _number(value: str) -> int:
+    try:
+        return max(0, int(float(value)))
+    except (ValueError, OverflowError):
+        return 0
+
+
 class EngineRunner:
     COMMANDS = {
         "yt-dlp": ("yt-dlp",),
@@ -277,6 +318,7 @@ class EngineRunner:
             marker_directory = tempfile.TemporaryDirectory(prefix="omnipull-")
             args = [
                 *yt_dlp_command(), "--no-playlist", "--continue", "--newline",
+                "--progress-template", YtDlpProgress.TEMPLATE,
                 "--embed-metadata", "-P", str(directory),
                 "-N", "8" if manifest else str(max(1, min(4, connections))),
             ]
@@ -387,6 +429,9 @@ class EngineRunner:
             *args, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT
         )
         output = bytearray()
+        media_progress = (
+            YtDlpProgress(progress) if engine == "yt-dlp" and progress else None
+        )
         try:
             while process.stdout is not None:
                 if control and control.paused:
@@ -401,7 +446,8 @@ class EngineRunner:
                 output.extend(block)
                 if len(output) > 8192:
                     del output[:-8192]
-                self._report_engine_progress(engine, block, progress)
+                if media_progress:
+                    media_progress.feed(block)
             await process.wait()
         except DownloadPaused:
             raise
@@ -474,25 +520,6 @@ class EngineRunner:
         except asyncio.TimeoutError:
             process.kill()
             await process.wait()
-
-    @staticmethod
-    def _report_engine_progress(
-        engine: str, output: bytes, callback: ProgressCallback | None
-    ) -> None:
-        if not callback or engine != "yt-dlp":
-            return
-        text = output.decode("utf-8", "replace")
-        match = re.search(
-            r"\[download\]\s+(\d+(?:\.\d+)?)% of\s+~?([\d.]+)\s*([KMG]?i?B).*?at\s+([\d.]+)\s*([KMG]?i?B/s)",
-            text,
-        )
-        if not match:
-            return
-        units = {"B": 1, "KB": 1000, "MB": 1000**2, "GB": 1000**3,
-                 "KiB": 1024, "MiB": 1024**2, "GiB": 1024**3}
-        total = int(float(match.group(2)) * units.get(match.group(3), 1))
-        speed = float(match.group(4)) * units.get(match.group(5).removesuffix("/s"), 1)
-        callback(int(total * float(match.group(1)) / 100), total, speed)
 
     async def _download_aria2(
         self,
@@ -675,22 +702,18 @@ def _report_aria2_chunks(state: dict, callback: ChunkCallback) -> None:
     bitfield = str(state.get("bitfield", "")).removeprefix("0x")
     bits = "".join(f"{int(char, 16):04b}" for char in bitfield if char in "0123456789abcdefABCDEF")
     bits = bits[:pieces]
-    connections = int(state.get("connections", 0))
     total = int(state.get("totalLength", 0))
-    completed = int(state.get("completedLength", 0))
-    speed = float(state.get("downloadSpeed", 0))
     for index in range(count):
-        begin = index * pieces // count if pieces else 0
-        end = (index + 1) * pieces // count if pieces else 0
-        group = bits[begin:end] if bits else ""
-        if group and all(bit == "1" for bit in group):
-            status, received = "completed", total * (index + 1) // count
-        elif any(bit == "1" for bit in group) or index < connections:
-            status, received = "downloading", min(completed, total * (index + 1) // count)
-        else:
-            status, received = "connecting", 0
-        callback(index, status, received, total * (index + 1) // count if total else 0,
-                 speed / max(connections, 1), status == "completed")
+        # With fewer pieces than cells, neighbouring cells show the same piece.
+        begin = index * pieces // count
+        end = max(begin + 1, (index + 1) * pieces // count)
+        group = bits[begin:end]
+        done = group.count("1") / (end - begin) if pieces else 0.0
+        size = total * (index + 1) // count - total * index // count
+        status = (
+            "completed" if done == 1 else "downloading" if done else "pending"
+        )
+        callback(index, status, int(size * done), size, 0.0, status == "completed")
 
 
 @dataclass
