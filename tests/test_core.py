@@ -86,7 +86,7 @@ def test_router_selects_media_engines():
     assert router.route("https://www.facebook.com/watch/?v=123").engine == "yt-dlp"
     assert router.route("https://soundcloud.com/creator/track").engine == "yt-dlp"
     assert router.route("https://cdn.example.org/live.m3u8").engine == "yt-dlp"
-    assert router.route("https://cdn.example.org/archive.zip").engine == "aria2c"
+    assert router.route("https://cdn.example.org/archive.zip").engine == "builtin"
 
 
 @pytest.mark.parametrize(
@@ -268,7 +268,8 @@ def test_native_host_launches_detached_gui_when_rpc_is_unavailable(monkeypatch):
     import omnipull.core.native_host as native_host
 
     launched = {}
-    monkeypatch.setattr(ipc_server, "validate_download_url", lambda value: value)
+    for module in ("engines", "queue_manager"):
+        monkeypatch.setattr(f"omnipull.core.{module}.validate_download_url", lambda value: value)
 
     class RefusedConnection:
         def __init__(self, *_args, **_kwargs):
@@ -460,7 +461,8 @@ def test_extension_http_fallback_requires_registered_extension_and_excludes_cook
         encoding="utf-8",
     )
     monkeypatch.setattr(ipc_server, "config_directory", lambda: config_directory)
-    monkeypatch.setattr(ipc_server, "validate_download_url", lambda url: url)
+    for module in ("engines", "queue_manager"):
+        monkeypatch.setattr(f"omnipull.core.{module}.validate_download_url", lambda url: url)
     confirmation_request = {}
 
     def show_confirmation(request):
@@ -541,7 +543,8 @@ def test_authenticated_wake_and_confirm_probes_dispatch_to_existing_gui(
     import omnipull.core.ipc_server as ipc_server
     from omnipull.gui.app import _wake_existing_instance
 
-    monkeypatch.setattr(ipc_server, "validate_download_url", lambda value: value)
+    for module in ("engines", "queue_manager"):
+        monkeypatch.setattr(f"omnipull.core.{module}.validate_download_url", lambda value: value)
     focus_requests = []
     confirmation_requests = []
     manager = QueueManager(str(tmp_path / "queue.sqlite3"), AppConfig())
@@ -711,7 +714,8 @@ def test_chunked_downloader_validates_ranges_and_reports_progress(tmp_path, monk
             self.end_headers()
 
         def do_GET(self):
-            start, end = map(int, self.headers["Range"].removeprefix("bytes=").split("-"))
+            first, last = self.headers["Range"].removeprefix("bytes=").split("-")
+            start, end = int(first), int(last) if last else len(content) - 1
             chunk = content[start : end + 1]
             self.send_response(206)
             self.send_header("Content-Length", str(len(chunk)))
@@ -752,7 +756,8 @@ def test_chunked_downloader_pauses_and_resumes_partial_ranges(tmp_path, monkeypa
             self.end_headers()
 
         def do_GET(self):
-            start, end = map(int, self.headers["Range"].removeprefix("bytes=").split("-"))
+            first, last = self.headers["Range"].removeprefix("bytes=").split("-")
+            start, end = int(first), int(last) if last else len(content) - 1
             chunk = content[start : end + 1]
             self.send_response(206)
             self.send_header("Content-Length", str(len(chunk)))
@@ -801,14 +806,13 @@ def test_chunked_downloader_pauses_and_resumes_partial_ranges(tmp_path, monkeypa
         transfer.join(timeout=5)
         assert not transfer.is_alive()
         assert isinstance(outcome[0], DownloadPaused)
-        assert (tmp_path / "resumable.bin.parts").is_dir()
+        assert (tmp_path / "resumable.bin.part.json").is_file()
 
         control.resume()
         resumed = downloader.download(
             url,
             tmp_path,
             control=control,
-            resume_state=states[-1],
         )
         assert resumed.read_bytes() == content
     finally:

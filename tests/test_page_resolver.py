@@ -162,7 +162,7 @@ def test_socks5h_direct_urls_use_builtin_downloader_but_manifests_use_ytdlp(
     tmp_path, monkeypatch
 ):
     monkeypatch.setattr(
-        "omnipull.core.queue_manager.validate_download_url", lambda value: value
+        "omnipull.core.queue_manager.validate_download_url", lambda value, **_options: value
     )
     config = AppConfig(
         database_path=str(tmp_path / "queue.sqlite3"),

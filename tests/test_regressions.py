@@ -191,7 +191,7 @@ def test_failed_media_engine_never_saves_the_page(site, manager, monkeypatch, en
 
 def test_router_matches_whole_domains_only():
     for url in ("https://www.dropbox.com/a.zip", "https://www.fedex.com/a.pdf"):
-        assert URLRouter().route(url).engine == "aria2c"
+        assert URLRouter().route(url).engine == "builtin"
 
 
 def test_failed_item_does_not_stop_the_queue(site, manager):
@@ -213,19 +213,17 @@ def test_builtin_resume_keeps_partial_data(site, manager, tmp_path):
     assert paused["status"] == "paused"
     assert paused["etag"] == '"stable"'
     folder = tmp_path / "downloads" / "Documents"
-    kept = sum(path.stat().st_size for path in folder.rglob("*.part"))
-    assert kept > 0
+    missing = json.loads((folder / "file.bin.part.json").read_text())["missing"]
+    assert sum(last - first + 1 for first, last in missing) <= len(CONTENT) - 1_000_000
     site.delay = 0.0
     site.requests.clear()
     manager.set_status(identifier, "queued")
     asyncio.run(manager.run_queue())
-    fetched = 0
-    for method, _path, headers in site.requests:
-        if method == "GET":
-            first, last = headers["Range"].removeprefix("bytes=").split("-")
-            fetched += int(last) - int(first) + 1
-    assert fetched == len(CONTENT) - kept
+    for _method, _path, headers in site.requests:
+        start = int(headers["Range"].removeprefix("bytes=").split("-")[0])
+        assert any(first <= start <= last for first, last in missing)
     assert (folder / "file.bin").read_bytes() == CONTENT
+    assert [path.name for path in folder.iterdir()] == ["file.bin"]
 
 
 def test_resume_discards_parts_when_segment_count_changes(site, manager, tmp_path):
@@ -442,3 +440,153 @@ const ask = (frameId, loadStartedAt) => new Promise((resolve) => {
         capture_output=True, text=True, check=True, timeout=20,
     )
     assert json.loads(output.stdout) == ["first.m3u8", "second.m3u8", "framed.m3u8"]
+
+
+class SpeedSite:
+    """Serve CONTENT with a per-connection rate, a connection limit and custom headers."""
+
+    def __init__(self, *, rate=0, limit=99, content=CONTENT, headers=(), slow_from=None):
+        self.active = self.peak = self.refused = self.served = 0
+        lock = threading.Lock()
+        site = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                with lock:
+                    if site.active >= limit:
+                        site.refused += 1
+                        self.send_error(503)
+                        return
+                    site.active += 1
+                    site.peak = max(site.peak, site.active)
+                try:
+                    first, last = self.headers.get("Range", "bytes=0-")[6:].split("-")
+                    start, end = int(first), int(last) if last else len(content) - 1
+                    self.send_response(206)
+                    self.send_header("Content-Range", f"bytes {start}-{end}/{len(content)}")
+                    self.send_header("Content-Length", str(end - start + 1))
+                    self.send_header("ETag", '"v1"')
+                    for name, value in headers:
+                        self.send_header(name, value)
+                    self.end_headers()
+                    speed = rate
+                    if slow_from is not None and start >= slow_from:
+                        speed = 50_000
+                    for offset in range(start, end + 1, 16384):
+                        block = content[offset:min(offset + 16384, end + 1)]
+                        self.wfile.write(block)
+                        site.served += len(block)
+                        if speed:
+                            time.sleep(len(block) / speed)
+                except OSError:
+                    pass
+                finally:
+                    with lock:
+                        site.active -= 1
+
+            def log_message(self, *_args):
+                return
+
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.url = f"http://127.0.0.1:{self.server.server_port}/file.bin"
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_error):
+        self.server.shutdown()
+        self.server.server_close()
+
+
+@pytest.fixture
+def local_urls(monkeypatch):
+    for module in (engines_module, queue_module):
+        monkeypatch.setattr(module, "validate_download_url", lambda value: value)
+
+
+def test_connections_grow_only_while_they_help(local_urls, tmp_path):
+    chosen = []
+    with SpeedSite(rate=400_000) as limited_per_connection:
+        started = time.monotonic()
+        result = engines_module.ChunkedHTTPDownloader(segments=8).download(
+            limited_per_connection.url, tmp_path, connections_callback=chosen.append
+        )
+        elapsed = time.monotonic() - started
+    assert result.read_bytes() == CONTENT
+    assert limited_per_connection.peak >= 4
+    assert elapsed < len(CONTENT) / 400_000 * 0.6
+    assert chosen[0] >= 4
+
+
+def test_refused_connections_lower_the_count_without_failing(local_urls, tmp_path):
+    with SpeedSite(rate=700_000, limit=2) as site:
+        result = engines_module.ChunkedHTTPDownloader(segments=16).download(
+            site.url, tmp_path, start_connections=6
+        )
+    assert result.read_bytes() == CONTENT
+    assert site.refused and site.peak == 2
+
+
+def test_mirrors_share_the_work_and_bad_mirrors_are_dropped(local_urls, tmp_path):
+    with SpeedSite(rate=600_000) as first, SpeedSite(rate=600_000) as second, \
+            SpeedSite(content=CONTENT[:-7]) as wrong:
+        result = engines_module.ChunkedHTTPDownloader(segments=6).download(
+            first.url, tmp_path, mirrors=[wrong.url, second.url]
+        )
+    assert result.read_bytes() == CONTENT
+    assert second.served > 500_000
+
+
+def test_idle_connection_takes_over_a_slow_tail(local_urls, tmp_path):
+    content = CONTENT[:3 * 1024 * 1024]
+    with SpeedSite(rate=2_000_000, content=content, slow_from=len(content) // 2) as site:
+        started = time.monotonic()
+        result = engines_module.ChunkedHTTPDownloader(segments=8).download(site.url, tmp_path)
+        elapsed = time.monotonic() - started
+    assert result.read_bytes() == content
+    # A fixed half on one 50 kB/s connection would need about 31 seconds.
+    assert elapsed < 20
+
+
+def test_server_file_name_replaces_only_automatic_names(local_urls, manager):
+    header = ("Content-Disposition", "attachment; filename*=UTF-8''%D8%AA%D9%82%D8%B1%D9%8A%D8%B1.pdf")
+    with SpeedSite(headers=[header]) as site:
+        automatic = manager.enqueue(site.url)
+        chosen = manager.enqueue(site.url, filename="mine.pdf")
+        asyncio.run(manager.run_queue())
+    assert item(manager, automatic)["filename"] == "تقرير.pdf"
+    assert item(manager, chosen)["filename"] == "mine.pdf"
+
+
+def test_queue_runs_several_items_at_once(local_urls, manager):
+    with SpeedSite(rate=3_000_000) as site:
+        manager.config.max_concurrent = 3
+        manager.http.segments = 1
+        identifiers = [manager.enqueue(site.url, filename=f"{index}.zip") for index in range(4)]
+        asyncio.run(manager.run_queue())
+    assert site.peak == 3
+    assert {item(manager, entry)["status"] for entry in identifiers} == {"completed"}
+
+
+def test_remote_dns_proxy_never_resolves_locally(tmp_path, monkeypatch):
+    def leak(*_args, **_options):
+        raise AssertionError("local DNS lookup")
+
+    monkeypatch.setattr("omnipull.core.config.socket.getaddrinfo", leak)
+    config = AppConfig(
+        database_path=str(tmp_path / "q.sqlite3"), proxy_enabled=True,
+        proxy_type="socks5h", proxy_port=9050,
+    )
+    manager = QueueManager(config.database_path, config)
+    manager.enqueue("https://hidden.example/file.zip")
+    magnet = "magnet:?xt=urn:btih:" + "a" * 40 + "&dn=Some.iso"
+    with pytest.raises(ValueError, match="expose"):
+        manager.enqueue(magnet)
+    config.proxy_enabled = False
+    added = item(manager, manager.enqueue(magnet))
+    assert (added["engine"], added["title"]) == ("aria2c", "Some.iso")
+
+
+def test_sponsorblock_is_opt_in():
+    assert AppConfig().sponsorblock is False

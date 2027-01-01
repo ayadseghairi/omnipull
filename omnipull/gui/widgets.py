@@ -341,6 +341,21 @@ class SettingsDialog(QDialog):
             self.register_browser_button.clicked.connect(register_browser)
         general_layout.addRow(self.directory_label, self.directory)
         general_layout.addRow(self.segments_label, self.segments)
+        current = config or AppConfig()
+        self.concurrent = QSpinBox()
+        self.concurrent.setRange(1, 8)
+        self.concurrent.setValue(current.max_concurrent)
+        self.concurrent_label = QLabel()
+        self.speed_limit = QSpinBox()
+        self.speed_limit.setRange(0, 10_000_000)
+        self.speed_limit.setSingleStep(128)
+        self.speed_limit.setValue(current.speed_limit_bytes // 1024)
+        self.speed_limit_label = QLabel()
+        self.sponsorblock = QCheckBox()
+        self.sponsorblock.setChecked(current.sponsorblock)
+        general_layout.addRow(self.concurrent_label, self.concurrent)
+        general_layout.addRow(self.speed_limit_label, self.speed_limit)
+        general_layout.addRow(self.sponsorblock)
         if register_browser:
             general_layout.addRow(self.register_browser_button)
         self.tabs.addTab(general, "")
@@ -432,6 +447,10 @@ class SettingsDialog(QDialog):
         self.tabs.setTabText(1, self.i18n.t("widgets.settings_network"))
         self.directory_label.setText(self.i18n.t("widgets.download_directory"))
         self.segments_label.setText(self.i18n.t("widgets.max_segments"))
+        self.concurrent_label.setText(self.i18n.t("widgets.max_concurrent"))
+        self.speed_limit_label.setText(self.i18n.t("widgets.speed_limit"))
+        self.speed_limit.setSpecialValueText(self.i18n.t("widgets.speed_unlimited"))
+        self.sponsorblock.setText(self.i18n.t("widgets.sponsorblock"))
         self.proxy_enabled.setText(self.i18n.t("widgets.proxy_enabled"))
         self.proxy_type_label.setText(self.i18n.t("widgets.proxy_type"))
         self.proxy_host_label.setText(self.i18n.t("widgets.proxy_host_label"))
@@ -462,6 +481,9 @@ class SettingsDialog(QDialog):
         else:
             candidate = replace(
                 self.config,
+                max_concurrent=self.concurrent.value(),
+                speed_limit_bytes=self.speed_limit.value() * 1024,
+                sponsorblock=self.sponsorblock.isChecked(),
                 proxy_enabled=self.proxy_enabled.isChecked(),
                 proxy_type=str(self.proxy_type.currentData()),
                 proxy_host=self.proxy_host.text().strip(),
@@ -482,6 +504,9 @@ class SettingsDialog(QDialog):
                 return
         try:
             if candidate is not None and self.config is not None:
+                self.config.max_concurrent = candidate.max_concurrent
+                self.config.speed_limit_bytes = candidate.speed_limit_bytes
+                self.config.sponsorblock = candidate.sponsorblock
                 self.config.proxy_enabled = candidate.proxy_enabled
                 self.config.proxy_type = candidate.proxy_type
                 self.config.proxy_host = candidate.proxy_host

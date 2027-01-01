@@ -257,7 +257,8 @@
     "quit": "إنهاء",
     "queued_notice": "أُضيف {filename} إلى القائمة",
     "clipboard_title": "OmniPull",
-    "clipboard_queued": "أُضيف الرابط إلى القائمة"
+    "clipboard_queued": "أُضيف الرابط إلى القائمة",
+    "completed_notice": "اكتمل تنزيل {filename}"
   },
   "widgets": {
     "threads": "الجزء",
@@ -291,7 +292,11 @@
     "proxy_testing": "جارٍ اختبار الوكيل…",
     "proxy_test_failed": "فشل اختبار الوكيل",
     "register_browser": "تسجيل إضافة المتصفح",
-    "download_card_default": "تنزيل"
+    "download_card_default": "تنزيل",
+    "max_concurrent": "التنزيلات المتزامنة",
+    "speed_limit": "حد السرعة (KiB/s)",
+    "speed_unlimited": "بلا حد",
+    "sponsorblock": "حذف مقاطع الرعاية من فيديوهات YouTube (SponsorBlock)"
   },
   "context_menu": {
     "open_file": "فتح الملف",
@@ -357,6 +362,8 @@
     "title_heading": "العنوان",
     "error_heading": "الخطأ",
     "id_heading": "المعرّف",
-    "untitled": "بلا عنوان"
+    "untitled": "بلا عنوان",
+    "mirror_help": "رابط بديل للملف نفسه؛ يمكن تكراره",
+    "mirror_single": "يُستخدم --mirror مع رابط واحد فقط"
   }
 }

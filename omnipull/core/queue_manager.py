@@ -13,15 +13,18 @@ import time
 import uuid
 from pathlib import Path
 from typing import Any, Callable
-from urllib.parse import urlsplit
+from urllib.parse import parse_qsl, urlsplit
 
-from .config import AppConfig, category_for, validate_download_url
+from .config import (
+    AppConfig, category_for, is_magnet, resolves_remotely, validate_download_url,
+)
 from .engines import (
     ChunkedHTTPDownloader, DownloadControl, DownloadPaused,
-    EngineError, EngineRunner, aria2_control_file, filename_from_url, media_stem,
-    safe_filename, validate_request_headers,
+    EngineError, EngineRunner, RejectedResponse, WebPageResponse, aria2_control_file,
+    check_url, filename_from_url, media_stem, safe_filename, validate_request_headers,
 )
 from .router import URLRouter
+from .segments import INITIAL_CONNECTIONS
 
 ProgressCallback = Callable[[str, int, int, float], None]
 QueueChunkCallback = Callable[[str, int, str, int, int, float, bool], None]
@@ -60,6 +63,8 @@ class QueueManager:
         "filename_reserved": "INTEGER NOT NULL DEFAULT 0",
         "start_requested": "INTEGER NOT NULL DEFAULT 0",
         "owner_pid": "INTEGER NOT NULL DEFAULT 0",
+        "filename_auto": "INTEGER NOT NULL DEFAULT 0",
+        "mirrors": "TEXT NOT NULL DEFAULT '[]'",
     }
 
     def __init__(self, database: str | Path, config: AppConfig | None = None) -> None:
@@ -110,7 +115,12 @@ class QueueManager:
                     updated_at REAL NOT NULL
                 )"""
             )
-            db.execute("PRAGMA user_version = 7")
+            db.execute(
+                """CREATE TABLE IF NOT EXISTS host_connections (
+                    host TEXT PRIMARY KEY, connections INTEGER NOT NULL, updated_at REAL NOT NULL
+                )"""
+            )
+            db.execute("PRAGMA user_version = 8")
 
     @staticmethod
     def _url_hash(url: str) -> str:
@@ -145,6 +155,31 @@ class QueueManager:
             ).fetchone()
         return str(row["action"]) if row else None
 
+    def check_url(self, url: str) -> str:
+        """Validate a URL or magnet link, honoring proxies that resolve DNS remotely."""
+        proxy = self.config.get_proxy_url()
+        if is_magnet(url):
+            return check_url(url, proxy)
+        if resolves_remotely(proxy):
+            return validate_download_url(url, resolve_dns=False)
+        return validate_download_url(url)
+
+    def _remembered_connections(self, url: str) -> int:
+        with self._connect() as db:
+            row = db.execute(
+                "SELECT connections FROM host_connections WHERE host=?", (urlsplit(url).netloc,)
+            ).fetchone()
+        return row["connections"] if row else INITIAL_CONNECTIONS
+
+    def _remember_connections(self, url: str, connections: int) -> None:
+        with self._connect() as db:
+            db.execute(
+                """INSERT INTO host_connections (host,connections,updated_at) VALUES (?,?,?)
+                   ON CONFLICT(host) DO UPDATE SET
+                   connections=excluded.connections,updated_at=excluded.updated_at""",
+                (urlsplit(url).netloc, connections, time.time()),
+            )
+
     def enqueue(
         self,
         url: str,
@@ -163,13 +198,20 @@ class QueueManager:
         resume_supported: bool = False,
         scheduled_at: float | None = None,
         request_headers: dict[str, str] | None = None,
+        filename_auto: bool = False,
+        mirrors: list[str] | None = None,
     ) -> str:
-        url = validate_download_url(url)
+        url = self.check_url(url)
+        mirrors = [self.check_url(mirror) for mirror in mirrors or [] if mirror.strip()]
         safe_headers = validate_request_headers(request_headers)
         route = self.router.route(url, engine=engine, is_manifest=is_manifest)
         file_name: str | None
         if filename or title.strip():
             file_name = safe_filename(filename or title)
+        elif is_magnet(url):
+            name = dict(parse_qsl(urlsplit(url).query)).get("dn", "")
+            file_name = safe_filename(name or "torrent")
+            category = category or ("Torrents" if "Torrents" in self.config.categories else None)
         elif route.engine in PAGE_ENGINE_CATEGORIES and not (
             is_manifest or route.reason == "HLS or DASH manifest"
         ):
@@ -177,6 +219,7 @@ class QueueManager:
             file_name = None
         else:
             file_name = filename_from_url(url)
+            filename_auto = True
         display_title = title.strip() or file_name or url
         guessed_category = category or (
             category_for(file_name, self.config.categories)
@@ -209,15 +252,16 @@ class QueueManager:
                 """INSERT INTO downloads (
                     id,url,title,filename,category,destination,engine,status,priority,
                     created_at,updated_at,format_profile,referer,user_agent,is_manifest,size_bytes,total_bytes,
-                    segment_count,resume_supported,chunk_map,scheduled_at,headers_required
-                ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                    segment_count,resume_supported,chunk_map,scheduled_at,headers_required,
+                    filename_auto,mirrors
+                ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                 (
                     identifier, url, display_title, file_name, guessed_category,
                     destination or str(Path(self.config.download_directory) / guessed_category),
                     route.engine, "queued", priority, timestamp, timestamp,
                     format_profile, referer, user_agent[:1024], int(is_manifest), size_bytes, size_bytes, segment_count,
                     int(resume_supported), json.dumps(initial_map), scheduled_at,
-                    int(bool(safe_headers)),
+                    int(bool(safe_headers)), int(filename_auto), json.dumps(mirrors),
                 ),
             )
         if safe_headers:
@@ -538,6 +582,11 @@ class QueueManager:
             if chunk_progress:
                 chunk_progress(identifier, index, status, received, total, speed, verified)
 
+        def forward_chunk(*state: Any) -> None:
+            # The built-in engine already persists its complete state.
+            if chunk_progress:
+                chunk_progress(identifier, *state)
+
         watcher = asyncio.create_task(self._watch_external_pause(identifier, control))
         try:
             with self._headers_lock:
@@ -580,12 +629,9 @@ class QueueManager:
             http_headers.update(request_headers)
             result: Path | None = None
             failures: list[str] = []
-            resume_state = {
-                "etag": task.get("etag"),
-                "accept_ranges": task.get("accept_ranges"),
-                "chunk_map": task.get("chunk_map"),
-            }
-            for candidate in engines_to_try:
+            mirrors = json.loads(task.get("mirrors") or "[]")
+            while engines_to_try:
+                candidate = engines_to_try.pop(0)
                 try:
                     if candidate == "builtin":
                         result = await asyncio.to_thread(
@@ -597,9 +643,16 @@ class QueueManager:
                             headers=http_headers,
                             speed_limit=self.config.speed_limit_bytes,
                             progress=report_progress,
-                            chunk_progress=report_chunk,
+                            chunk_progress=forward_chunk,
                             state_callback=persist_http_state,
-                            resume_state=resume_state,
+                            prefer_remote_name=bool(task.get("filename_auto")),
+                            mirrors=mirrors,
+                            start_connections=await asyncio.to_thread(
+                                self._remembered_connections, task["url"]
+                            ),
+                            connections_callback=lambda count: self._remember_connections(
+                                task["url"], count
+                            ),
                             control=control,
                         )
                     elif self.engines.available(candidate):
@@ -615,6 +668,9 @@ class QueueManager:
                             user_agent=task.get("user_agent", ""),
                             headers=request_headers,
                             is_manifest=bool(task.get("is_manifest")),
+                            connections=self.config.max_segments,
+                            mirrors=mirrors,
+                            sponsorblock=self.config.sponsorblock,
                             control=control,
                             progress=report_progress,
                             chunk_progress=report_chunk,
@@ -629,6 +685,13 @@ class QueueManager:
                     break
                 except DownloadPaused:
                     raise
+                except RejectedResponse as exc:
+                    failures.append(f"{candidate}: {exc}")
+                    break
+                except WebPageResponse as exc:
+                    # Another file engine would save the page itself as the download.
+                    failures.append(f"{candidate}: {exc}")
+                    engines_to_try = [] if request_headers else ["yt-dlp"]
                 except (EngineError, OSError, ValueError) as exc:
                     message = str(exc)
                     if proxy_url and masked_proxy_url:
@@ -636,8 +699,14 @@ class QueueManager:
                     failures.append(f"{candidate}: {message}")
             if result is None:
                 raise EngineError("; ".join(failures))
-            filename = result.name if result.is_file() else task.get("filename")
-            size = result.stat().st_size if result.is_file() else task.get("total_bytes", 0)
+            if candidate != "builtin" and task.get("filename"):
+                _remove_partial_files(directory / task["filename"])
+            filename = result.name if result.exists() and result != directory else task.get("filename")
+            if result.is_dir() and result != directory:
+                # Torrents and galleries may produce a folder of their own.
+                size = sum(path.stat().st_size for path in result.rglob("*") if path.is_file())
+            else:
+                size = result.stat().st_size if result.is_file() else task.get("total_bytes", 0)
             with self._connect() as db:
                 db.execute(
                     """UPDATE downloads SET status='completed',filename=?,total_bytes=?,
@@ -712,21 +781,38 @@ class QueueManager:
         requested_only: bool = False,
         on_result: Callable[[dict[str, Any]], None] | None = None,
     ) -> list[dict[str, Any]]:
-        """Run every ready item; a failed item is reported and does not stop the rest."""
-        results = []
-        while True:
-            try:
-                result = await self.run_next(
-                    progress, chunk_progress,
-                    scheduled_only=scheduled_only, requested_only=requested_only,
-                )
-            except DownloadFailed as exc:
-                result = {**exc.task, "error": str(exc)}
-            if result is None:
-                return results
-            results.append(result)
-            if on_result:
-                on_result(result)
+        """Run ready items, several at a time; a failed item does not stop the rest."""
+        results: list[dict[str, Any]] = []
+        active = 0
+
+        async def worker(index: int) -> None:
+            nonlocal active
+            while True:
+                # Honor a limit lowered in the settings while the queue runs.
+                if index and index >= self.config.max_concurrent:
+                    return
+                active += 1
+                try:
+                    result = await self.run_next(
+                        progress, chunk_progress,
+                        scheduled_only=scheduled_only, requested_only=requested_only,
+                    )
+                except DownloadFailed as exc:
+                    result = {**exc.task, "error": str(exc)}
+                finally:
+                    active -= 1
+                if result is not None:
+                    results.append(result)
+                    if on_result:
+                        on_result(result)
+                elif active:
+                    # Items may be added while other downloads are still running.
+                    await asyncio.sleep(0.3)
+                else:
+                    return
+
+        await asyncio.gather(*(worker(index) for index in range(self.config.max_concurrent)))
+        return results
 
     def export_queue(self, path: str | Path) -> None:
         Path(path).write_text(json.dumps(self.list(), indent=2), encoding="utf-8")
@@ -750,7 +836,7 @@ def _remove_partial_files(target: Path) -> None:
     if control.exists():
         target.unlink(missing_ok=True)
         control.unlink(missing_ok=True)
-    for suffix in (".part", ".wget.part"):
+    for suffix in (".part", ".part.json", ".wget.part"):
         target.with_name(target.name + suffix).unlink(missing_ok=True)
     shutil.rmtree(target.with_name(target.name + ".parts"), ignore_errors=True)
 

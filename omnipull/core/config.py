@@ -5,6 +5,7 @@ from __future__ import annotations
 import ipaddress
 import json
 import os
+import re
 import secrets
 import socket
 import sys
@@ -63,6 +64,8 @@ class AppConfig:
     )
     rules: list[dict[str, str]] = field(default_factory=list)
     language: str = "en"
+    max_concurrent: int = 3
+    sponsorblock: bool = False
 
     def get_proxy_url(self) -> str | None:
         if self.proxy_enabled:
@@ -138,6 +141,8 @@ class ConfigStore:
             raise ValueError("rpc_port must be between 1 and 65535")
         if not (1 <= config.max_segments <= 64):
             raise ValueError("max_segments must be between 1 and 64")
+        if not isinstance(config.max_concurrent, int) or not 1 <= config.max_concurrent <= 8:
+            raise ValueError("max_concurrent must be between 1 and 8")
         if config.speed_limit_bytes < 0:
             raise ValueError("speed_limit_bytes cannot be negative")
         if config.use_tor and not config.tor_proxy:
@@ -240,6 +245,15 @@ def validate_download_url(url: str, *, resolve_dns: bool = True) -> str:
     if any(not address.is_global for address in addresses):
         raise ValueError("URLs resolving to private, reserved, or local addresses are not accepted")
     return candidate
+
+
+def is_magnet(url: str) -> bool:
+    return bool(re.match(r"magnet:\?(?:.*&)?xt=urn:bt(?:ih|mh):[0-9A-Za-z]+", url.strip(), re.I))
+
+
+def resolves_remotely(proxy: str | None) -> bool:
+    """True when the proxy must perform DNS, so a local lookup would leak the host."""
+    return bool(proxy) and urlsplit(proxy).scheme.lower() == "socks5h"
 
 
 def category_for(filename: str, categories: dict[str, list[str]] | None = None) -> str:

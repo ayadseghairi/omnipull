@@ -13,7 +13,7 @@ import time
 from pathlib import Path
 
 from omnipull import __version__
-from omnipull.core.config import ConfigStore, validate_download_url
+from omnipull.core.config import ConfigStore
 from omnipull.core.engines import engine_executable
 from omnipull.core.i18n import I18nManager
 from omnipull.core.ipc_server import serve
@@ -123,6 +123,7 @@ def build_parser(i18n: I18nManager | None = None) -> argparse.ArgumentParser:
     add.add_argument("--directory", help=i18n.t("cli.directory_help"))
     add.add_argument("--engine", default="auto", help=i18n.t("cli.engine_help"))
     add.add_argument("--priority", type=int, default=0, help=i18n.t("cli.priority_help"))
+    add.add_argument("--mirror", action="append", default=[], help=i18n.t("cli.mirror_help"))
     subparsers.add_parser("list", help=i18n.t("cli.list_help"))
     subparsers.add_parser("run", help=i18n.t("cli.run_help"))
     subparsers.add_parser("run-once", help=i18n.t("cli.run_once_help"))
@@ -153,9 +154,9 @@ def _watch(manager: QueueManager, i18n: I18nManager) -> int:
     try:
         while True:
             current = _clipboard(i18n)
-            if current != previous and current.startswith(("http://", "https://")):
+            if current != previous and current.startswith(("http://", "https://", "magnet:")):
                 try:
-                    identifier = manager.enqueue(validate_download_url(current))
+                    identifier = manager.enqueue(current)
                     print(i18n.t("cli.clipboard_queued", id=identifier, url=current))
                 except ValueError as exc:
                     print(i18n.t("cli.clipboard_rejected", error=exc), file=sys.stderr)
@@ -209,12 +210,14 @@ def main(argv: list[str] | None = None) -> int:
         if args.watch_clipboard:
             return _watch(manager, i18n)
         if args.command == "add":
+            if args.mirror and len(args.urls) > 1:
+                raise ValueError(i18n.t("cli.mirror_single"))
             for url in args.urls:
                 identifier = manager.enqueue(
                     url,
                     category=args.category or ("Music" if args.preset == "music" else None),
                     destination=args.directory,
-                    engine=args.engine, priority=args.priority,
+                    engine=args.engine, priority=args.priority, mirrors=args.mirror,
                 )
                 print(i18n.t("cli.queued", id=identifier, url=url))
             return 0

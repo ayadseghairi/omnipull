@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import asyncio
-import concurrent.futures
+import email.message
 import http.client
 import json
+import mimetypes
+import os
 import re
 import secrets
 import shutil
@@ -17,12 +19,17 @@ import threading
 import time
 import urllib.error
 import urllib.request
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Callable
+from typing import Any, Callable
 from urllib.parse import unquote, urlsplit
 
-from .config import validate_download_url
+from .config import is_magnet, resolves_remotely, validate_download_url
 from .router import is_hls_manifest_url
+from .segments import (
+    INITIAL_CONNECTIONS, PartialState, RangeUnsupported, RateLimiter, SegmentedTransfer,
+    Source, _retry_delay as retry_delay,
+)
 
 ProgressCallback = Callable[[int, int, float], None]
 ChunkCallback = Callable[[int, str, int, int, float, bool], None]
@@ -42,6 +49,26 @@ def engine_executable(name: str) -> str | None:
     if local_executable:
         return local_executable
     return shutil.which(name)
+
+
+def check_url(url: str, proxy: str | None = None) -> str:
+    """Validate a URL without leaking its host to local DNS when a proxy resolves it."""
+    if is_magnet(url):
+        if proxy:
+            raise ValueError("Torrents cannot be sent through the proxy and would expose your address")
+        return url.strip()
+    if resolves_remotely(proxy):
+        return validate_download_url(url, resolve_dns=False)
+    return validate_download_url(url)
+
+
+def yt_dlp_command() -> list[str]:
+    """Base command; yt-dlp needs a JavaScript runtime for complete YouTube formats."""
+    command = ["yt-dlp", "--ignore-config"]
+    node = None if shutil.which("deno") else shutil.which("node")
+    if node:
+        command.extend(["--js-runtimes", f"node:{node}"])
+    return command
 
 
 class DownloadPaused(Exception):
@@ -113,7 +140,7 @@ def validate_request_headers(headers: dict[str, str] | None) -> dict[str, str]:
 
 
 def build_url_opener(proxy: str | None = None) -> urllib.request.OpenerDirector:
-    handlers: list[urllib.request.BaseHandler] = [_SafeRedirectHandler()]
+    handlers: list[urllib.request.BaseHandler] = [_SafeRedirectHandler(proxy)]
     if not proxy:
         return urllib.request.build_opener(*handlers)
 
@@ -188,6 +215,14 @@ class EngineError(RuntimeError):
     pass
 
 
+class RejectedResponse(EngineError):
+    """The file does not exist; trying another engine cannot help."""
+
+
+class WebPageResponse(EngineError):
+    """The URL is a web page; only a page-aware engine can help."""
+
+
 class EngineRunner:
     COMMANDS = {
         "yt-dlp": ("yt-dlp",),
@@ -217,11 +252,14 @@ class EngineRunner:
         user_agent: str = "",
         headers: dict[str, str] | None = None,
         is_manifest: bool = False,
+        connections: int = 16,
+        mirrors: list[str] | None = None,
+        sponsorblock: bool = False,
         control: DownloadControl | None = None,
         progress: ProgressCallback | None = None,
         chunk_progress: ChunkCallback | None = None,
     ) -> Path:
-        validate_download_url(url)
+        check_url(url, proxy)
         request_headers = validate_request_headers(headers)
         directory.mkdir(parents=True, exist_ok=True)
         manifest = is_manifest or is_hls_manifest_url(url)
@@ -230,16 +268,20 @@ class EngineRunner:
         if engine == "aria2c":
             return await self._download_aria2(
                 url, directory, filename=filename, proxy=proxy, speed_limit=speed_limit,
-                referer=referer, user_agent=user_agent, control=control, progress=progress, chunk_progress=chunk_progress,
+                referer=referer, user_agent=user_agent, connections=connections,
+                mirrors=mirrors, control=control, progress=progress, chunk_progress=chunk_progress,
             )
         marker_directory: tempfile.TemporaryDirectory | None = None
         wget_partial: Path | None = None
         if engine == "yt-dlp":
             marker_directory = tempfile.TemporaryDirectory(prefix="omnipull-")
             args = [
-                "yt-dlp", "--ignore-config", "--no-playlist", "--continue",
-                "--sponsorblock-remove", "all", "--embed-metadata", "-P", str(directory),
+                *yt_dlp_command(), "--no-playlist", "--continue", "--newline",
+                "--embed-metadata", "-P", str(directory),
+                "-N", "8" if manifest else str(max(1, min(4, connections))),
             ]
+            if sponsorblock:
+                args.extend(["--sponsorblock-remove", "sponsor"])
             if filename:
                 template_name = media_stem(safe_filename(filename)) or "download"
                 template = str(directory / template_name).replace("%", "%%")
@@ -255,7 +297,6 @@ class EngineRunner:
             for name, value in request_headers.items():
                 args.extend(["--add-headers", f"{name}:{value}"])
             if manifest:
-                args.extend(["-N", "8"])
                 if format_profile not in {"1080p MP4", "720p MP4", "Best Video MKV"}:
                     args.extend(["--merge-output-format", "mp4"])
             if format_profile == "1080p MP4":
@@ -295,7 +336,7 @@ class EngineRunner:
             # Resume only our own partial file, never an unrelated finished file.
             wget_target = directory / safe_filename(filename or filename_from_url(url))
             wget_partial = wget_target.with_name(wget_target.name + ".wget.part")
-            args = ["wget", "--continue", "--output-document", str(wget_partial), url]
+            args = ["wget", "--tries=3", "--timeout=30", "--continue", "--output-document", str(wget_partial), url]
             if referer:
                 args[1:1] = ["--referer", _safe_engine_header(referer)]
             if user_agent:
@@ -386,7 +427,17 @@ class EngineRunner:
                 )
             if reported and Path(reported[-1]).is_file():
                 return Path(reported[-1])
-        sidecar_suffixes = {".part", ".temp"}
+        if engine == "gallery-dl":
+            # gallery-dl prints one path per line and prefixes skipped files with "#".
+            written = {
+                Path(line.removeprefix("#").strip())
+                for line in output.decode("utf-8", "replace").splitlines()
+            }
+            written = {path for path in written if path.is_absolute() and path.is_file()}
+            if not written:
+                raise EngineError("gallery-dl found nothing to download")
+            return written.pop() if len(written) == 1 else directory
+        sidecar_suffixes = {".part", ".temp", ".json"}
         if engine in {"yt-dlp", "spotdl"}:
             sidecar_suffixes.update(
                 {
@@ -453,6 +504,8 @@ class EngineRunner:
         speed_limit: int,
         referer: str = "",
         user_agent: str = "",
+        connections: int = 16,
+        mirrors: list[str] | None = None,
         control: DownloadControl | None,
         progress: ProgressCallback | None,
         chunk_progress: ChunkCallback | None,
@@ -467,8 +520,7 @@ class EngineRunner:
         args = [
             "aria2c", "--enable-rpc=true", "--rpc-listen-all=false",
             f"--rpc-listen-port={port}", f"--rpc-secret={secret}",
-            "--console-log-level=warn", "--continue=true", "--max-connection-per-server=16",
-            "--split=16",
+            "--console-log-level=warn", "--continue=true", "--seed-time=0",
         ]
         process = await asyncio.create_subprocess_exec(
             *args, stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL
@@ -480,12 +532,18 @@ class EngineRunner:
             options = {
                 "dir": str(directory),
                 "continue": "true",
-                "max-connection-per-server": "16",
-                "split": "16",
+                "max-connection-per-server": str(max(1, min(16, connections))),
+                "split": str(max(1, connections)),
+                "min-split-size": "1M",
+                "file-allocation": "none",
+                "follow-torrent": "mem",
+                "follow-metalink": "mem",
+                "bt-stop-timeout": "300",
                 "allow-overwrite": "false",
                 "auto-file-renaming": "true",
             }
-            options["out"] = target.name
+            if not is_magnet(url):
+                options["out"] = target.name
             if referer:
                 options["referer"] = _safe_engine_header(referer)
             if user_agent:
@@ -500,7 +558,7 @@ class EngineRunner:
                 options["all-proxy"] = proxy
             if speed_limit:
                 options["max-overall-download-limit"] = str(speed_limit)
-            gid = await self._aria2_call(endpoint, token, "aria2.addUri", [[url], options])
+            gid = await self._aria2_call(endpoint, token, "aria2.addUri", [[url, *(mirrors or [])], options])
             while True:
                 if control and control.paused:
                     await self._aria2_call(endpoint, token, "aria2.pause", [gid])
@@ -509,7 +567,7 @@ class EngineRunner:
                 state = await self._aria2_call(
                     endpoint, token, "aria2.tellStatus",
                     [gid, ["status", "totalLength", "completedLength", "downloadSpeed",
-                           "connections", "numPieces", "bitfield", "errorMessage", "files"]],
+                           "connections", "numPieces", "bitfield", "errorMessage", "files", "followedBy", "dir"]],
                 )
                 total = int(state.get("totalLength", 0))
                 completed = int(state.get("completedLength", 0))
@@ -518,15 +576,25 @@ class EngineRunner:
                     progress(completed, total, speed)
                 if chunk_progress:
                     _report_aria2_chunks(state, chunk_progress)
+                if state.get("status") == "complete" and state.get("followedBy"):
+                    # Torrent metadata or a Metalink finished; follow the real content.
+                    gid = state["followedBy"][0]
+                    continue
                 if state.get("status") == "complete":
                     break
                 if state.get("status") in {"error", "removed"}:
                     raise EngineError(state.get("errorMessage") or f"aria2 status: {state.get('status')}")
                 await asyncio.sleep(0.35)
             await self._stop_aria2(process, endpoint, token)
-            for entry in state.get("files") or []:
-                if entry.get("path") and Path(entry["path"]).is_file():
-                    return Path(entry["path"])
+            files = [
+                Path(entry["path"]) for entry in state.get("files") or []
+                if entry.get("path") and Path(entry["path"]).is_file()
+            ]
+            if len(files) == 1:
+                return files[0]
+            if files:
+                root = Path(os.path.commonpath(files))
+                return root if root.is_dir() else root.parent
             raise EngineError("aria2c finished without producing a file")
         except DownloadPaused:
             raise
@@ -625,20 +693,20 @@ def _report_aria2_chunks(state: dict, callback: ChunkCallback) -> None:
                  speed / max(connections, 1), status == "completed")
 
 
-def _block_size(speed_limit: int, connections: int) -> int:
-    if speed_limit <= 0:
-        return 256 * 1024
-    return max(4096, min(256 * 1024, speed_limit // (connections * 2)))
+@dataclass
+class _Probe:
+    response: Any
+    total: int
+    validator: str
+    ranges: bool
 
 
 class ChunkedHTTPDownloader:
-    def __init__(self, *, segments: int = 16, timeout: int = 30, user_agent: str = "OmniPull/1.0.0") -> None:
-        self.segments = max(1, min(64, segments))
+    def __init__(self, *, segments: int = 16, timeout: int = 30, user_agent: str = "OmniPull/1.1") -> None:
+        self.segments = segments
         self.timeout = timeout
         self.user_agent = user_agent
-
-    def _opener(self, proxy: str | None) -> urllib.request.OpenerDirector:
-        return build_url_opener(proxy)
+        self.limiter = RateLimiter()
 
     def download(
         self,
@@ -646,293 +714,254 @@ class ChunkedHTTPDownloader:
         directory: Path,
         *,
         filename: str | None = None,
+        prefer_remote_name: bool = False,
         proxy: str | None = None,
         headers: dict[str, str] | None = None,
         speed_limit: int = 0,
+        mirrors: list[str] | None = None,
+        start_connections: int = INITIAL_CONNECTIONS,
         progress: ProgressCallback | None = None,
         chunk_progress: ChunkCallback | None = None,
         state_callback: StateCallback | None = None,
-        resume_state: dict | None = None,
+        connections_callback: Callable[[int], None] | None = None,
         control: DownloadControl | None = None,
     ) -> Path:
-        validate_download_url(url)
+        check_url(url, proxy)
         directory.mkdir(parents=True, exist_ok=True)
-        opener = self._opener(proxy)
+        self.limiter.limit = speed_limit
+        opener = build_url_opener(proxy)
         request_headers = {"User-Agent": self.user_agent}
         request_headers.update(validate_request_headers(headers))
-        probe = urllib.request.Request(url, headers=request_headers, method="HEAD")
-        total = 0
-        etag = ""
-        ranges = False
-        try:
-            with opener.open(probe, timeout=self.timeout) as response:
-                total = int(response.headers.get("Content-Length", "0"))
-                etag = response.headers.get("ETag", "") or response.headers.get("Last-Modified", "")
-                ranges = "bytes" in response.headers.get("Accept-Ranges", "").lower()
-                disposition = response.headers.get("Content-Disposition", "")
-                match = re.search(r'filename\*?=(?:UTF-8\'\')?["]?([^";]+)', disposition, re.I)
-                remote_name = unquote(match.group(1).strip('"')) if match else filename_from_url(response.geturl())
-        except (urllib.error.HTTPError, urllib.error.URLError, ValueError):
-            remote_name = filename_from_url(url)
+        name = safe_filename(filename or filename_from_url(url))
+        part = directory / f"{name}.part"
+        state_path = directory / f"{name}.part.json"
+        # Layout used by OmniPull 1.0; its parts cannot be verified safely.
+        shutil.rmtree(directory / f"{name}.parts", ignore_errors=True)
 
-        target = directory / safe_filename(filename or remote_name)
-        if target.exists():
-            target = self._next_available(target)
-        part_dir = target.with_name(target.name + ".parts")
-        single_part = target.with_name(target.name + ".part")
-        old_etag = str((resume_state or {}).get("etag") or "")
-        has_partial_data = part_dir.exists() or single_part.exists()
-        if has_partial_data and (not etag or old_etag != etag):
-            shutil.rmtree(part_dir, ignore_errors=True)
-            single_part.unlink(missing_ok=True)
-            resume_state = None
-        self._persist_state(state_callback, etag, ranges, total, [])
-
-        if total > 0 and ranges and total >= 2 * 1024 * 1024 and self.segments > 1:
-            return self._download_ranges(
-                url, target, total, etag, opener, request_headers, part_dir,
-                speed_limit, progress, chunk_progress, state_callback, control,
-            )
-        return self._download_single(
-            url, target, total, etag, ranges, opener, request_headers, single_part,
-            speed_limit, progress, chunk_progress, state_callback, control,
-        )
-
-    def _download_ranges(
-        self,
-        url: str,
-        target: Path,
-        total: int,
-        etag: str,
-        opener: urllib.request.OpenerDirector,
-        headers: dict[str, str],
-        part_dir: Path,
-        speed_limit: int,
-        progress: ProgressCallback | None,
-        chunk_progress: ChunkCallback | None,
-        state_callback: StateCallback | None,
-        control: DownloadControl | None,
-    ) -> Path:
-        count = min(self.segments, 32, total)
-        # Part files are only reusable with identical segment boundaries.
-        layout = json.dumps({"total": total, "count": count, "etag": etag})
-        layout_file = part_dir / "layout.json"
-        if part_dir.exists() and (
-            not layout_file.is_file()
-            or layout_file.read_text(encoding="utf-8") != layout
-        ):
-            shutil.rmtree(part_dir)
-        part_dir.mkdir(parents=True, exist_ok=True)
-        layout_file.write_text(layout, encoding="utf-8")
-        lock = threading.Lock()
-        received = [sum(min((part_dir / f"{index}.part").stat().st_size,
-                            total * (index + 1) // count - total * index // count)
-                        for index in range(count) if (part_dir / f"{index}.part").exists())]
-        resumed_bytes = received[0]
-        block_size = _block_size(speed_limit, count)
-        started = time.monotonic()
-        stopped = threading.Event()
-        chunk_states = [
-            {"status": "pending", "received": 0, "total": 0, "speed": 0.0, "verified": False}
-            for _ in range(count)
-        ]
-
-        def report(index: int, state: str, done: int, expected: int, speed: float, verified=False) -> None:
-            with lock:
-                chunk_states[index] = {
-                    "status": state, "received": done, "total": expected,
-                    "speed": speed, "verified": verified,
-                }
-                snapshot = [dict(chunk) for chunk in chunk_states]
-            self._persist_state(state_callback, etag, True, total, snapshot, received[0])
-            if chunk_progress:
-                chunk_progress(index, state, done, expected, speed, verified)
-
-        def fetch(index: int) -> Path:
+        for attempt in range(2):
             if control:
                 control.check()
-            if stopped.is_set():
-                raise EngineError("Segment transfer stopped after another segment failed")
-            start = total * index // count
-            end = total * (index + 1) // count - 1
-            part = part_dir / f"{index}.part"
-            existing = min(part.stat().st_size, end - start + 1) if part.exists() else 0
-            if existing >= end - start + 1:
-                report(index, "completed", existing, end - start + 1, 0.0, True)
-                return part
-            range_start = start + existing
-            request_headers = {**headers, "Range": f"bytes={range_start}-{end}"}
-            if etag:
-                request_headers["If-Range"] = etag
-            report(index, "connecting", existing, end - start + 1, 0.0)
-            request = urllib.request.Request(url, headers=request_headers)
-            try:
-                with opener.open(request, timeout=self.timeout) as response:
-                    if response.status != 206:
-                        raise EngineError("Server stopped honoring byte-range requests")
-                    content_range = response.headers.get("Content-Range", "")
-                    expected = f"bytes {range_start}-{end}/{total}"
-                    if content_range != expected:
-                        raise EngineError("Server returned an invalid byte range")
-                    mode = "ab" if existing else "wb"
-                    with part.open(mode) as stream:
-                        while True:
-                            if control:
-                                control.check()
-                            if stopped.is_set():
-                                raise EngineError("Segment transfer stopped after another segment failed")
-                            block = response.read(block_size)
-                            if not block:
-                                break
-                            stream.write(block)
-                            with lock:
-                                received[0] += len(block)
-                                current_received = received[0]
-                            byte_count = part.stat().st_size
-                            session_bytes = current_received - resumed_bytes
-                            speed = session_bytes / max(time.monotonic() - started, 0.001)
-                            report(index, "downloading", byte_count, end - start + 1, speed)
-                            if progress:
-                                progress(current_received, total, speed)
-                            self._throttle(started, speed_limit, session_bytes, control)
-                expected_size = end - start + 1
-                if part.stat().st_size != expected_size:
-                    raise EngineError(f"Segment {index + 1} ended before all bytes arrived")
-                report(index, "completed", expected_size, expected_size,
-                       expected_size / max(time.monotonic() - started, 0.001), True)
-                return part
-            except DownloadPaused:
-                stopped.set()
-                raise
-            except Exception as exc:
-                stopped.set()
-                if control and control.paused:
-                    raise DownloadPaused("Download paused; partial data is preserved") from exc
-                raise
-
-        try:
-            with concurrent.futures.ThreadPoolExecutor(max_workers=count) as pool:
-                parts = list(pool.map(fetch, range(count)))
-            assembled = target.with_name(target.name + ".assemble")
-            with assembled.open("wb") as output:
-                for part in parts:
-                    with part.open("rb") as source:
-                        shutil.copyfileobj(source, output)
-            if assembled.stat().st_size != total:
-                assembled.unlink(missing_ok=True)
-                raise EngineError("Downloaded file size does not match the server's content length")
-            assembled.replace(target)
-            shutil.rmtree(part_dir, ignore_errors=True)
+            saved = PartialState.load(state_path, part) if attempt == 0 else None
+            probe = self._probe(url, opener, request_headers, saved)
+            with probe.response:
+                self._reject_web_page(url, name, probe.response)
+                remote_name = self._remote_name(name, probe.response)
+                try:
+                    if probe.ranges:
+                        done = self._segmented(
+                            url, opener, request_headers, part, state_path, probe, saved,
+                            [*(mirrors or []), *redirect_mirrors(opener, proxy)],
+                            start_connections, progress, chunk_progress, state_callback,
+                            connections_callback, control,
+                        )
+                    else:
+                        done = self._single(
+                            part, probe, progress, chunk_progress, state_callback, control
+                        )
+                except RangeUnsupported:
+                    # The remote file changed or ranges broke: start over once.
+                    state_path.unlink(missing_ok=True)
+                    if attempt:
+                        raise EngineError("The server changed the file during the transfer")
+                    continue
+            if not done:
+                raise DownloadPaused("Download paused; partial data is preserved")
+            target = directory / (remote_name if prefer_remote_name else name)
+            if target.exists():
+                target = self._next_available(target)
+            part.replace(target)
+            state_path.unlink(missing_ok=True)
             return target
-        except Exception as exc:
-            stopped.set()
-            if control and control.paused:
-                raise DownloadPaused("Download paused; partial data is preserved") from exc
-            raise
+        raise EngineError("The transfer could not be completed")
 
-    def _download_single(
-        self,
-        url: str,
-        target: Path,
-        total: int,
-        etag: str,
-        ranges: bool,
-        opener: urllib.request.OpenerDirector,
-        headers: dict[str, str],
-        part: Path,
-        speed_limit: int,
-        progress: ProgressCallback | None,
-        chunk_progress: ChunkCallback | None,
-        state_callback: StateCallback | None,
-        control: DownloadControl | None,
-    ) -> Path:
-        existing = part.stat().st_size if part.exists() and ranges else 0
-        request_headers = dict(headers)
-        if existing:
-            request_headers["Range"] = f"bytes={existing}-"
-            if etag:
-                request_headers["If-Range"] = etag
-        if chunk_progress:
-            chunk_progress(0, "connecting", existing, total, 0.0, False)
-        request = urllib.request.Request(url, headers=request_headers)
-        started = time.monotonic()
-        mode = "wb"
-        with opener.open(request, timeout=self.timeout) as response:
-            if existing and response.status == 206:
-                content_range = response.headers.get("Content-Range", "")
-                if not content_range.startswith(f"bytes {existing}-"):
-                    raise EngineError("Server returned an invalid resume range")
-                mode = "ab"
-                range_match = re.search(r"/(\d+)$", content_range)
-                if range_match:
-                    total = int(range_match.group(1))
-            else:
-                existing = 0
-                total = int(response.headers.get("Content-Length", total))
-            self._persist_state(state_callback, etag, ranges, total, [
-                {"status": "downloading", "received": existing, "total": total,
-                 "speed": 0.0, "verified": False}
-            ], existing)
-            received = existing
-            block_size = _block_size(speed_limit, 1)
-            with part.open(mode) as output:
-                while True:
-                    if control:
-                        control.check()
-                    block = response.read(block_size)
-                    if not block:
-                        break
-                    output.write(block)
-                    received += len(block)
-                    session_bytes = received - existing
-                    speed = session_bytes / max(time.monotonic() - started, 0.001)
-                    if progress:
-                        progress(received, total, speed)
-                    if chunk_progress:
-                        chunk_progress(0, "downloading", received, total, speed, False)
-                    self._persist_state(state_callback, etag, ranges, total, [
-                        {"status": "downloading", "received": received, "total": total,
-                         "speed": speed, "verified": False}
-                    ], received)
-                    self._throttle(started, speed_limit, session_bytes, control)
-        if total and part.stat().st_size != total:
+    def _probe(self, url, opener, headers, saved: PartialState | None) -> _Probe:
+        """Open the file. The same connection then delivers the first bytes."""
+        start = saved.missing[0][0] if saved and saved.missing else 0
+        for failures in range(1, 5):
+            try:
+                try:
+                    response = opener.open(
+                        urllib.request.Request(url, headers={**headers, "Range": f"bytes={start}-"}),
+                        timeout=self.timeout,
+                    )
+                except urllib.error.HTTPError as exc:
+                    if exc.code not in {400, 405, 416, 501}:
+                        raise
+                    response = opener.open(
+                        urllib.request.Request(url, headers=headers), timeout=self.timeout
+                    )
+                break
+            except urllib.error.HTTPError as exc:
+                if exc.code in {404, 410}:
+                    raise RejectedResponse(f"HTTP {exc.code}: {exc.reason}") from exc
+                if exc.code not in {408, 425, 429, 500, 502, 503, 504} or failures == 4:
+                    raise
+                time.sleep(retry_delay(exc, failures))
+            except (OSError, urllib.error.URLError):
+                if failures == 4:
+                    raise
+                time.sleep(2 ** (failures - 1))
+        validator = response.headers.get("ETag") or response.headers.get("Last-Modified") or ""
+        match = re.fullmatch(
+            rf"bytes {start}-(\d+)/(\d+)", response.headers.get("Content-Range", "")
+        )
+        if response.status == 206 and match and int(match.group(1)) == int(match.group(2)) - 1:
+            total = int(match.group(2))
+            if saved and (saved.total != total or saved.validator != validator):
+                response.close()
+                saved.missing = []
+                return self._probe(url, opener, headers, None)
+            return _Probe(response, total, validator, True)
+        if response.status == 206:
+            response.close()
+            response = opener.open(
+                urllib.request.Request(url, headers=headers), timeout=self.timeout
+            )
+        length = response.headers.get("Content-Length", "")
+        return _Probe(response, int(length) if length.isdigit() else 0, validator, False)
+
+    @staticmethod
+    def _reject_web_page(url: str, name: str, response: Any) -> None:
+        kind = response.headers.get("Content-Type", "").split(";", 1)[0].strip().lower()
+        disposition = response.headers.get("Content-Disposition", "").lower()
+        wanted = (Path(urlsplit(url).path).suffix.lower(), Path(name).suffix.lower())
+        if (
+            kind in {"text/html", "application/xhtml+xml"}
+            and "attachment" not in disposition
+            and not {".html", ".htm", ".xhtml"}.intersection(wanted)
+        ):
+            raise WebPageResponse("The server returned a web page instead of a file")
+
+    @staticmethod
+    def _remote_name(name: str, response: Any) -> str:
+        """Prefer the server's own file name, then a name that has an extension."""
+        disposition = response.headers.get("Content-Disposition", "")
+        if disposition:
+            message = email.message.Message()
+            message["content-disposition"] = disposition
+            suggested = message.get_filename()
+            if suggested:
+                try:
+                    # urllib decodes raw UTF-8 header bytes as Latin-1.
+                    suggested = suggested.encode("latin-1").decode("utf-8")
+                except UnicodeError:
+                    pass
+                return safe_filename(unquote(suggested))
+        if Path(name).suffix:
+            return name
+        redirected = filename_from_url(response.geturl())
+        if Path(redirected).suffix:
+            return redirected
+        kind = response.headers.get("Content-Type", "").split(";", 1)[0].strip().lower()
+        if kind in {"", "application/octet-stream"}:
+            return name
+        return name + (mimetypes.guess_extension(kind) or "")
+
+    def _segmented(
+        self, url, opener, headers, part, state_path, probe, saved, mirrors,
+        start_connections, progress, chunk_progress, state_callback,
+        connections_callback, control,
+    ) -> bool:
+        resuming = bool(saved and saved.missing)
+        if resuming:
+            state = saved
+        else:
+            with part.open("wb") as output:
+                output.truncate(probe.total)
+            state = PartialState(
+                state_path, probe.total, probe.validator, [(0, probe.total - 1)]
+            )
+        state.save()
+        maximum = max(1, min(32, self.segments))
+        cell_count = max(16, maximum)
+        previous: list[dict | None] = [None] * cell_count
+
+        def report(transfer: SegmentedTransfer) -> None:
+            cells = transfer.cells(cell_count)
+            if progress:
+                progress(transfer.received, transfer.total, transfer.speed)
+            if chunk_progress:
+                for index, cell in enumerate(cells):
+                    if cell != previous[index]:
+                        previous[index] = cell
+                        chunk_progress(
+                            index, cell["status"], cell["received"], cell["total"],
+                            cell["speed"], cell["verified"],
+                        )
+            self._persist_state(
+                state_callback, probe.validator, True, transfer.total, cells,
+                transfer.received, transfer.speed, transfer.active,
+            )
+
+        transfer = SegmentedTransfer(
+            opener=opener,
+            sources=[
+                Source(url, probe.validator),
+                *(Source(mirror, primary=False) for mirror in dict.fromkeys(mirrors) if mirror != url),
+            ],
+            headers=headers, part=part, state=state, first_response=probe.response,
+            max_connections=maximum, start_connections=start_connections, limiter=self.limiter,
+            paused=lambda: bool(control and control.paused), report=report,
+        )
+        done = transfer.run()
+        if done and connections_callback:
+            connections_callback(transfer.tuner.best)
+        return done
+
+    def _single(
+        self, part, probe, progress, chunk_progress, state_callback, control
+    ) -> bool:
+        """Servers without byte ranges: one connection, not resumable."""
+        received, total = 0, probe.total
+        started = last_report = time.monotonic()
+
+        def report(status: str) -> None:
+            speed = received / max(time.monotonic() - started, 0.001)
+            cell = {"status": status, "received": received, "total": total,
+                    "speed": speed, "verified": status == "completed"}
+            if progress:
+                progress(received, total, speed)
+            if chunk_progress:
+                chunk_progress(0, status, received, total, speed, status == "completed")
+            self._persist_state(
+                state_callback, probe.validator, False, total, [cell], received, speed, 1
+            )
+
+        with part.open("wb") as output:
+            while True:
+                if control and control.paused:
+                    return False
+                block = probe.response.read1(self.limiter.block_size())
+                if not block:
+                    break
+                self.limiter.wait(len(block), lambda: bool(control and control.paused))
+                output.write(block)
+                received += len(block)
+                if time.monotonic() - last_report >= 0.25:
+                    last_report = time.monotonic()
+                    report("downloading")
+        if total and received != total:
             raise EngineError("Downloaded file size does not match the server's content length")
-        part.replace(target)
-        if chunk_progress:
-            chunk_progress(0, "completed", received, total, received / max(time.monotonic() - started, 0.001), True)
-        return target
+        total = received
+        report("completed")
+        return True
 
     @staticmethod
     def _persist_state(
-        callback: StateCallback | None,
-        etag: str,
-        ranges: bool,
-        total: int,
-        chunks: list[dict],
-        received: int = 0,
+        callback: StateCallback | None, validator: str, ranges: bool, total: int,
+        chunks: list[dict], received: int, speed: float, connections: int,
     ) -> None:
         if callback:
             callback({
-                "etag": etag,
+                "etag": validator,
                 "accept_ranges": ranges,
                 "total_bytes": total,
-                "bytes_received": received or sum(int(chunk.get("received", 0)) for chunk in chunks),
+                "bytes_received": received,
+                "speed_bytes": int(speed),
                 "resume_supported": ranges,
-                "segment_count": len(chunks),
+                "segment_count": connections,
                 "chunk_map": chunks,
             })
-
-    @staticmethod
-    def _throttle(
-        started: float, limit: int, received: int, control: DownloadControl | None = None
-    ) -> None:
-        while limit > 0:
-            delay = received / limit - (time.monotonic() - started)
-            if delay <= 0:
-                return
-            if control:
-                control.check()
-            time.sleep(min(delay, 0.25))
 
     @staticmethod
     def _next_available(path: Path) -> Path:
@@ -943,9 +972,37 @@ class ChunkedHTTPDownloader:
         raise EngineError(f"Could not find an available filename for {path.name}")
 
 
+def redirect_mirrors(opener: urllib.request.OpenerDirector, proxy: str | None) -> list[str]:
+    """Mirrors announced by the server itself (RFC 6249 "duplicate" links)."""
+    found: list[tuple[int, str]] = []
+    for handler in opener.handlers:
+        for value in getattr(handler, "links", ()):
+            for entry in re.split(r",\s*(?=<)", value):
+                match = re.match(r"<([^>]+)>(.*)", entry.strip())
+                if not match or not re.search(r"rel=\"?duplicate", match.group(2), re.I):
+                    continue
+                if not match.group(1).startswith(("http://", "https://")):
+                    continue
+                priority = re.search(r"pri=(\d+)", match.group(2))
+                found.append((int(priority.group(1)) if priority else 999, match.group(1)))
+    mirrors = []
+    for _priority, mirror in sorted(found)[:6]:
+        try:
+            mirrors.append(check_url(mirror, proxy))
+        except ValueError:
+            continue
+    return mirrors[:4]
+
+
 class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def __init__(self, proxy: str | None = None) -> None:
+        self.proxy = proxy
+        self.links: list[str] = []
+
     def redirect_request(self, req, fp, code, msg, headers, newurl):
-        validate_download_url(newurl)
+        check_url(newurl, self.proxy)
+        if not self.links:
+            self.links = list(headers.get_all("Link") or [])
         redirected = super().redirect_request(req, fp, code, msg, headers, newurl)
         if redirected and urlsplit(req.full_url).netloc.lower() != urlsplit(newurl).netloc.lower():
             redirected.remove_header("Cookie")

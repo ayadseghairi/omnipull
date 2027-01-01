@@ -30,7 +30,7 @@ from PySide6.QtWidgets import (
 )
 
 from omnipull import __version__
-from omnipull.core.config import ConfigStore, category_for, validate_download_url
+from omnipull.core.config import ConfigStore, category_for, is_magnet
 from omnipull.core.engines import engine_executable, filename_from_url, safe_filename
 from omnipull.core.i18n import I18nManager
 from omnipull.core.ipc_server import RPCServer, create_handler
@@ -663,14 +663,14 @@ class OmniPullWindow(QMainWindow):
         ):
             return None
         path = Path(destination) / filename
-        if path.is_file():
+        if path.exists():
             return path
         if item.get("status") != "completed":
             return path
         try:
             matches = [
                 candidate for candidate in Path(destination).iterdir()
-                if candidate.is_file()
+                if candidate.exists()
                 and candidate.stem.casefold() == path.stem.casefold()
             ]
         except OSError:
@@ -709,7 +709,7 @@ class OmniPullWindow(QMainWindow):
             return
         status = str(item.get("status") or "")
         path = self._download_path(item)
-        file_available = bool(path and path.is_file())
+        file_available = bool(path and path.exists())
         menu = QMenu(self)
         open_file = menu.addAction(self.i18n.t("context_menu.open_file"))
         open_file.setShortcut(QKeySequence("Return"))
@@ -752,7 +752,7 @@ class OmniPullWindow(QMainWindow):
         path = self._download_path(item) if item else None
         if not item or item.get("status") != "completed":
             return
-        if not path or not path.is_file():
+        if not path or not path.exists():
             self._offer_redownload(path)
             return
         if not QDesktopServices.openUrl(QUrl.fromLocalFile(str(path.resolve()))):
@@ -825,7 +825,7 @@ class OmniPullWindow(QMainWindow):
                 self.i18n.t("dialogs.errors.file_missing"),
             )
             return
-        if not path.is_file():
+        if not path.exists():
             QDesktopServices.openUrl(QUrl.fromLocalFile(str(path.parent)))
             return
         uri = QUrl.fromLocalFile(str(path.resolve())).toString()
@@ -1122,6 +1122,13 @@ class OmniPullWindow(QMainWindow):
         if result["id"] in self._removing_ids:
             self._finish_removal(result["id"])
             return
+        if result["status"] == "completed" and not self.isActiveWindow():
+            self.tray.notify(
+                self.i18n.t("tray.clipboard_title"),
+                self.i18n.t(
+                    "tray.completed_notice", filename=result.get("filename") or result["title"]
+                ),
+            )
         self.refresh()
 
     def _queue_finished(self, results: list[dict]) -> None:
@@ -1167,7 +1174,7 @@ class OmniPullWindow(QMainWindow):
 
     def confirm_download(self, request: dict, scheduled_at: float | None = None) -> str | None:
         try:
-            url = validate_download_url(str(request.get("url", "")))
+            url = self.manager.check_url(str(request.get("url", "")))
             route = self.router.route(url, is_manifest=bool(request.get("is_manifest")))
         except ValueError as exc:
             QMessageBox.warning(self, self.i18n.t("dialogs.errors.invalid_url_title"), str(exc))
@@ -1182,6 +1189,7 @@ class OmniPullWindow(QMainWindow):
         request.setdefault(
             "category",
             "Video" if is_manifest
+            else "Torrents" if is_magnet(url)
             else PAGE_ENGINE_CATEGORIES.get(request["engine"])
             or category_for(filename_from_url(url), self.config.categories),
         )
@@ -1203,6 +1211,7 @@ class OmniPullWindow(QMainWindow):
                 url,
                 title=selection["filename"],
                 filename=selection["filename"],
+                filename_auto=selection["filename_auto"],
                 category=selection["category"],
                 destination=selection["destination"],
                 engine=request["engine"],
@@ -1418,6 +1427,7 @@ class OmniPullWindow(QMainWindow):
     def _save_settings(self, directory: str, segments: int) -> None:
         previous_directory = self.config.download_directory
         previous_segments = self.config.max_segments
+        limit_changed = self.manager.http.limiter.limit != self.config.speed_limit_bytes
         self.config.download_directory = str(Path(directory).expanduser())
         self.config.max_segments = segments
         try:
@@ -1428,6 +1438,9 @@ class OmniPullWindow(QMainWindow):
             raise
         self.manager.config = self.config
         self.manager.http.segments = segments
+        if limit_changed:
+            # Applies to running built-in transfers immediately.
+            self.manager.http.limiter.limit = self.config.speed_limit_bytes
         self.refresh()
 
     def _toggle_clipboard(self, checked: bool) -> None:
@@ -1456,7 +1469,7 @@ class OmniPullWindow(QMainWindow):
         self.last_clipboard_hash = clipboard_hash
         if (
             self._clipboard_enabled
-            and text.startswith(("http://", "https://"))
+            and text.startswith(("http://", "https://", "magnet:"))
             and not self.manager.has_seen_url(text)
         ):
             self.confirm_download({"url": text})
@@ -1688,6 +1701,8 @@ def _arguments(argv: list[str]) -> tuple[argparse.Namespace, list[str]]:
     parser.add_argument("--confirm-size", type=int, default=0)
     parser.add_argument("--confirm-resumable", action="store_true")
     parser.add_argument("--confirm-result")
+    # Desktop handlers pass a clicked magnet link as a plain argument.
+    parser.add_argument("link", nargs="?")
     return parser.parse_known_args(argv)
 
 
@@ -1762,6 +1777,8 @@ def main() -> int:
             "size_bytes": arguments.confirm_size,
             "resumable": arguments.confirm_resumable,
         }
+    if request is None and arguments.link and is_magnet(arguments.link):
+        request = {"url": arguments.link}
     config = ConfigStore().load()
     if _wake_existing_instance(config, request):
         return 0
