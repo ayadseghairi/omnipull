@@ -10,4 +10,4 @@ Terminal=false
 Categories=Network;FileTransfer;AudioVideo;
 Keywords=download;youtube;torrent;aria2;spotify;video;music;
 StartupWMClass=omnipull
-MimeType=x-scheme-handler/magnet;application/x-bittorrent;
+MimeType=x-scheme-handler/magnet;

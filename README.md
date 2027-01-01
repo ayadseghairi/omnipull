@@ -23,7 +23,10 @@ OmniPull is an open-source download queue and desktop companion. It routes suppo
 - Translucent Fire-Red, IDM-style desktop UI with a GitHub-style chunk grid, live transfer telemetry, and a floating browser video download button.
 - Plug-and-play JSON translations with runtime language switching and right-to-left layout support.
 - Persistent SQLite queue with categories, priorities, import, scheduled starts, pause/resume, retryable failures, and interrupted-transfer recovery.
-- Multi-segment HTTP(S) transfers when servers advertise byte-range support, configurable segment count, proxy support, and a byte-per-second limit.
+- Adaptive multi-connection HTTP(S) transfers: connections are added only while they raise the total speed, the best count is remembered per host, and idle connections take over slow ranges.
+- Several downloads at once (three by default), a shared speed limit, and mirrors through `omnipull add URL --mirror OTHER_URL`, Metalink, or addresses announced by the server.
+- Magnet links and `.torrent` URLs through aria2.
+- SponsorBlock segment removal is optional and disabled by default.
 - CLI, optional PySide6 desktop GUI, system tray, and systemd user timer.
 - Chromium/Brave/Edge and Firefox extensions with an IDM-style confirmation window, media-page detection, optional download interception, and recent media URL detection.
 - Page Grabber scans rendered pages with an optional Playwright/system-browser engine, filters discovered video, audio, image, document, and archive assets, and queues selected files with page-session headers held only in memory.

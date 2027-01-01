@@ -30,7 +30,6 @@ def process(seconds=0.05):
 def window(request, tmp_path, monkeypatch):
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
     monkeypatch.setattr(queue_module, "validate_download_url", lambda value: value)
-    monkeypatch.setattr(app_module, "validate_download_url", lambda value: value)
     application = QApplication.instance() or QApplication([])
     application.setStyleSheet(APP_STYLESHEET)
     config = AppConfig(
@@ -167,3 +166,36 @@ def test_closing_during_a_download_asks_first(window, monkeypatch):
     assert window.close() is False
     assert window.isVisible()
     monkeypatch.setattr(window, "_worker_running", lambda: False)
+
+
+def test_downloaded_folder_can_be_opened(window, monkeypatch):
+    opened = []
+    monkeypatch.setattr(
+        app_module.QDesktopServices, "openUrl", lambda url: opened.append(url.toLocalFile()) or True
+    )
+    add_completed(window, "Torrent folder", exists=False)
+    os.mkdir(os.path.join(window.config.download_directory, "Torrent folder"))
+    window._open_file_on_double_click(window.download_table.item(0, 0))
+    assert [os.path.basename(path) for path in opened] == ["Torrent folder"]
+
+
+def test_magnet_link_is_accepted_as_plain_argument():
+    magnet = "magnet:?xt=urn:btih:" + "a" * 40
+    arguments, rest = app_module._arguments([magnet])
+    assert arguments.link == magnet and not rest
+
+
+def test_settings_save_queue_options(window):
+    from omnipull.gui.widgets import SettingsDialog
+
+    dialog = SettingsDialog(
+        window.config.download_directory, 8, window._save_settings, window,
+        i18n=window.i18n, config=window.config,
+    )
+    dialog.concurrent.setValue(5)
+    dialog.speed_limit.setValue(256)
+    dialog.sponsorblock.setChecked(True)
+    dialog._save()
+    saved = window.store.load()
+    assert (saved.max_concurrent, saved.speed_limit_bytes, saved.sponsorblock) == (5, 262144, True)
+    assert window.manager.http.limiter.limit == 262144

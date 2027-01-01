@@ -257,7 +257,8 @@
     "quit": "Quit",
     "queued_notice": "{filename} added to the queue",
     "clipboard_title": "OmniPull",
-    "clipboard_queued": "URL added to the queue"
+    "clipboard_queued": "URL added to the queue",
+    "completed_notice": "{filename} finished downloading"
   },
   "widgets": {
     "threads": "Chunk",
@@ -291,7 +292,11 @@
     "proxy_testing": "Testing proxy…",
     "proxy_test_failed": "Proxy test failed",
     "register_browser": "Register Browser Extension",
-    "download_card_default": "Download"
+    "download_card_default": "Download",
+    "max_concurrent": "Simultaneous downloads",
+    "speed_limit": "Speed limit (KiB/s)",
+    "speed_unlimited": "Unlimited",
+    "sponsorblock": "Cut sponsor segments from YouTube videos (SponsorBlock)"
   },
   "context_menu": {
     "open_file": "Open File",
@@ -357,6 +362,8 @@
     "title_heading": "Title",
     "error_heading": "Error",
     "id_heading": "ID",
-    "untitled": "Untitled"
+    "untitled": "Untitled",
+    "mirror_help": "another address of the same file; may be repeated",
+    "mirror_single": "--mirror can only be used with a single URL"
   }
 }

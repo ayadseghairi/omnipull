@@ -11,7 +11,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, BinaryIO, Callable
 from urllib.parse import urlsplit
 
-from .config import ConfigStore, config_directory, validate_download_url
+from .config import ConfigStore, config_directory
+from .engines import check_url
 from .queue_manager import QueueManager
 
 MAX_MESSAGE_SIZE = 1024 * 1024
@@ -150,7 +151,7 @@ def create_handler(
                 payload = json.loads(self.rfile.read(size))
                 if not isinstance(payload, dict) or set(payload) - {"url", "title", "category"}:
                     raise ValueError("request fields may only be url, title, and category")
-                url = validate_download_url(str(payload.get("url", "")))
+                url = manager.check_url(str(payload.get("url", "")))
                 identifier = manager.enqueue(
                     url,
                     title=str(payload.get("title", "")),
@@ -181,7 +182,7 @@ def create_handler(
                 }
                 if not isinstance(payload, dict) or set(payload) - allowed:
                     raise ValueError("request contains unsupported fields")
-                payload["url"] = validate_download_url(str(payload.get("url", "")))
+                payload["url"] = manager.check_url(str(payload.get("url", "")))
                 payload["title"] = str(payload.get("title", ""))[:512]
                 payload["referer"] = _referer_url(
                     str(payload.get("referer") or payload.get("page_url") or "")
@@ -272,7 +273,8 @@ def _safe_user_agent(value: str) -> str:
 
 
 def _show_confirmation(message: dict[str, Any]) -> dict[str, Any]:
-    url = validate_download_url(str(message.get("url", "")))
+    config = ConfigStore().load()
+    url = check_url(str(message.get("url", "")), config.get_proxy_url())
     title = str(message.get("title", ""))[:512]
     referer = _referer_url(str(message.get("referer") or message.get("page_url") or ""))
     page_url = _referer_url(str(message.get("page_url") or referer))
@@ -288,7 +290,6 @@ def _show_confirmation(message: dict[str, Any]) -> dict[str, Any]:
         "is_manifest": bool(message.get("is_manifest")),
         "detected_formats": message.get("detected_formats", []),
     }
-    config = ConfigStore().load()
     connection = http.client.HTTPConnection(
         config.rpc_host, config.rpc_port, timeout=5
     )

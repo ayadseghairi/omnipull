@@ -18,7 +18,7 @@ from PySide6.QtWidgets import (
     QLineEdit, QPushButton, QVBoxLayout, QWidget,
 )
 
-from omnipull.core.config import validate_download_url
+from omnipull.core.config import is_magnet, validate_download_url
 from omnipull.core.engines import engine_executable, filename_from_url, safe_filename
 from omnipull.core.i18n import I18nManager
 from omnipull.core.router import is_hls_manifest_url
@@ -257,6 +257,9 @@ class DownloadConfirmDialog(QDialog):
             flags=re.IGNORECASE,
         ).strip()
         is_media_engine = self.engine_name in {"yt-dlp", "spotdl"}
+        url_name = (
+            "torrent" if is_magnet(str(request["url"])) else filename_from_url(request["url"])
+        )
         if self.is_manifest:
             filename = f"{Path(safe_filename(page_title or 'video')).stem}.mp4"
         else:
@@ -264,7 +267,10 @@ class DownloadConfirmDialog(QDialog):
                 safe_filename(page_title)
                 if is_media_engine and page_title
                 else request.get("filename")
-                or (safe_filename(page_title) if page_title else filename_from_url(request["url"]))
+                or (
+                    url_name if Path(url_name).suffix or not page_title
+                    else safe_filename(page_title)
+                )
             )
         self._initial_filename = filename
         self.filename = QLineEdit(filename)
@@ -421,7 +427,7 @@ class DownloadConfirmDialog(QDialog):
             else self.i18n.t("dialogs.confirm.media_badge_spotdl")
             if self.engine_name == "spotdl"
             else self.i18n.t("dialogs.confirm.aria2_connections", count=self.segment_count)
-            if self.engine_name == "aria2c"
+            if self.engine_name in {"aria2c", "builtin"}
             else self.engine_name
         )
         selected_profile = self.format_selector.currentData()
@@ -569,8 +575,14 @@ class DownloadConfirmDialog(QDialog):
         self._stop_metadata_probe()
         super().reject()
 
-    def selection(self) -> dict[str, str]:
+    def selection(self) -> dict[str, str | bool]:
         return {
+            # An untouched suggestion may be replaced by the server's own file name.
+            "filename_auto": (
+                self.engine_name not in {"yt-dlp", "spotdl"}
+                and not self.request.get("filename")
+                and self.filename.text() == self._initial_filename
+            ),
             "action": self.action,
             "filename": self.filename.text().strip(),
             "category": str(self.category.currentData() or ""),

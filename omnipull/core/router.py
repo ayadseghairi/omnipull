@@ -44,6 +44,8 @@ class URLRouter:
     def route(
         self, url: str, *, engine: str = "auto", is_manifest: bool = False
     ) -> Route:
+        if url.lower().startswith("magnet:"):
+            return Route("aria2c", "Magnet link")
         if is_manifest or is_hls_manifest_url(url):
             return Route("yt-dlp", "HLS or DASH manifest", ("ffmpeg",))
         if engine != "auto":
@@ -68,5 +70,7 @@ class URLRouter:
             "soundcloud.com",
         ):
             return Route("yt-dlp", "Supported media page")
-        return Route("aria2c", "Direct URL", ("wget", "builtin"))
+        if path.endswith((".torrent", ".metalink", ".meta4")):
+            return Route("aria2c", "Torrent or Metalink file", ("builtin",))
+        return Route("builtin", "Direct URL", ("aria2c", "wget"))
 
