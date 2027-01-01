@@ -16,12 +16,26 @@ from urllib.parse import urlsplit
 from .config import AppConfig, category_for, validate_download_url
 from .engines import (
     ChunkedHTTPDownloader, DownloadControl, DownloadPaused,
-    EngineError, EngineRunner, safe_filename, validate_request_headers,
+    EngineError, EngineRunner, aria2_control_file, filename_from_url, media_stem,
+    safe_filename, validate_request_headers,
 )
 from .router import URLRouter
 
 ProgressCallback = Callable[[str, int, int, float], None]
 QueueChunkCallback = Callable[[str, int, str, int, int, float, bool], None]
+
+
+# Engines that resolve a page. Their failure must not trigger a raw page download.
+PAGE_ENGINES = {"yt-dlp", "spotdl", "gallery-dl", "streamlink", "ffmpeg"}
+PAGE_ENGINE_CATEGORIES = {"yt-dlp": "Video", "spotdl": "Music", "gallery-dl": "Images"}
+
+
+class DownloadFailed(EngineError):
+    """One queue item failed; its state is persisted and the queue may continue."""
+
+    def __init__(self, task: dict[str, Any], message: str) -> None:
+        super().__init__(message)
+        self.task = task
 
 
 class QueueManager:
@@ -41,6 +55,7 @@ class QueueManager:
         "chunk_map": "TEXT NOT NULL DEFAULT '[]'",
         "scheduled_at": "REAL",
         "headers_required": "INTEGER NOT NULL DEFAULT 0",
+        "filename_reserved": "INTEGER NOT NULL DEFAULT 0",
     }
 
     def __init__(self, database: str | Path, config: AppConfig | None = None) -> None:
@@ -78,6 +93,11 @@ class QueueManager:
             for name, declaration in self.TRANSFER_COLUMNS.items():
                 if name not in columns:
                     db.execute(f"ALTER TABLE downloads ADD COLUMN {name} {declaration}")
+                    if name == "filename_reserved":
+                        # Transfers started by older versions own their partial files.
+                        db.execute(
+                            "UPDATE downloads SET filename_reserved=1 WHERE bytes_received>0"
+                        )
             db.execute(
                 """CREATE TABLE IF NOT EXISTS seen_urls (
                     url_hash TEXT PRIMARY KEY,
@@ -86,7 +106,7 @@ class QueueManager:
                     updated_at REAL NOT NULL
                 )"""
             )
-            db.execute("PRAGMA user_version = 5")
+            db.execute("PRAGMA user_version = 6")
 
     @staticmethod
     def _url_hash(url: str) -> str:
@@ -142,9 +162,23 @@ class QueueManager:
     ) -> str:
         url = validate_download_url(url)
         safe_headers = validate_request_headers(request_headers)
-        file_name = safe_filename(filename or title or Path(url.split("?", 1)[0]).name or "download")
-        display_title = title.strip() or file_name
-        guessed_category = category or category_for(file_name, self.config.categories)
+        route = self.router.route(url, engine=engine, is_manifest=is_manifest)
+        file_name: str | None
+        if filename or title.strip():
+            file_name = safe_filename(filename or title)
+        elif route.engine in PAGE_ENGINE_CATEGORIES and not (
+            is_manifest or route.reason == "HLS or DASH manifest"
+        ):
+            # Page paths such as /watch are not names; let the engine use the title.
+            file_name = None
+        else:
+            file_name = filename_from_url(url)
+        display_title = title.strip() or file_name or url
+        guessed_category = category or (
+            category_for(file_name, self.config.categories)
+            if file_name
+            else PAGE_ENGINE_CATEGORIES[route.engine]
+        )
         if guessed_category not in self.config.categories:
             raise ValueError(f"Unknown category: {guessed_category}")
         if size_bytes < 0:
@@ -153,13 +187,12 @@ class QueueManager:
             raise ValueError("Scheduled start must be in the future")
         identifier = str(uuid.uuid4())
         timestamp = time.time()
-        route = self.router.route(url, engine=engine, is_manifest=is_manifest)
         proxy_url = self.config.get_proxy_url()
         if (
             engine == "auto"
             and proxy_url
             and urlsplit(proxy_url).scheme.lower() == "socks5h"
-            and not (is_manifest or route.reason == "HLS or DASH manifest")
+            and route.engine == "aria2c"
         ):
             route = self.router.route(url, engine="builtin")
         segment_count = max(1, min(32, self.config.max_segments))
@@ -318,6 +351,41 @@ class QueueManager:
                 ),
             )
 
+    @staticmethod
+    def _reserve_filename(db: sqlite3.Connection, task: dict[str, Any]) -> str | None:
+        """Claim a name that no existing file or other unfinished item uses."""
+        filename = task.get("filename")
+        if not filename or task.get("filename_reserved"):
+            return filename
+        directory = Path(task["destination"])
+        used = {path.name for path in directory.iterdir()} if directory.is_dir() else set()
+        used.update(
+            row["filename"]
+            for row in db.execute(
+                """SELECT filename FROM downloads
+                   WHERE destination=? AND id!=? AND filename_reserved=1
+                     AND status!='completed' AND filename IS NOT NULL""",
+                (task["destination"], task["id"]),
+            )
+        )
+        by_stem = task["engine"] in {"yt-dlp", "ffmpeg"}
+        if by_stem:
+            stem = media_stem(filename)
+            suffix = filename[len(stem):]
+        else:
+            stem, suffix = Path(filename).stem, Path(filename).suffix
+
+        def free(candidate: str) -> bool:
+            # Media engines choose the extension, so the whole stem must be unused.
+            key = media_stem(candidate) if by_stem else candidate
+            return not any(name == key or name.startswith(f"{key}.") for name in used)
+
+        candidate, index = filename, 1
+        while not free(candidate):
+            candidate = f"{stem} ({index}){suffix}"
+            index += 1
+        return candidate
+
     async def run_next(
         self,
         progress: ProgressCallback | None = None,
@@ -337,9 +405,11 @@ class QueueManager:
             if row is None:
                 return None
             task = dict(row)
+            task["filename"] = self._reserve_filename(db, task)
             db.execute(
-                "UPDATE downloads SET status='downloading',updated_at=? WHERE id=?",
-                (time.time(), task["id"]),
+                """UPDATE downloads SET status='downloading',filename=?,
+                   filename_reserved=1,updated_at=? WHERE id=?""",
+                (task["filename"], time.time(), task["id"]),
             )
 
         identifier = task["id"]
@@ -347,6 +417,14 @@ class QueueManager:
         state_lock = threading.Lock()
         last_saved = [0.0]
         last_statuses = [None]
+        # Validators learned during this run; losing them would discard partial data.
+        validators = {
+            key: task.get(key) for key in ("etag", "accept_ranges", "resume_supported")
+        }
+
+        def persist_http_state(state: dict) -> None:
+            validators.update({key: state.get(key) for key in validators})
+            persist_state(state)
 
         def persist_state(state: dict) -> None:
             chunk_map = state.get("chunk_map", [])
@@ -367,9 +445,7 @@ class QueueManager:
                 "total_bytes": total,
                 "speed_bytes": int(speed),
                 "segment_count": task.get("segment_count", self.config.max_segments),
-                "resume_supported": task.get("resume_supported", False),
-                "etag": task.get("etag", ""),
-                "accept_ranges": task.get("accept_ranges", False),
+                **validators,
                 "chunk_map": _decode_chunk_map(task.get("chunk_map", "[]")),
             })
 
@@ -395,9 +471,7 @@ class QueueManager:
                 "bytes_received": sum(int(chunk.get("received", 0)) for chunk in snapshot),
                 "total_bytes": sum(int(chunk.get("total", 0)) for chunk in snapshot),
                 "speed_bytes": int(sum(float(chunk.get("speed", 0)) for chunk in snapshot)),
-                "etag": task.get("etag", ""),
-                "accept_ranges": bool(task.get("accept_ranges", False)),
-                "resume_supported": bool(task.get("resume_supported", False)),
+                **validators,
             }
             persist_state(state)
             if chunk_progress:
@@ -420,12 +494,28 @@ class QueueManager:
             if (
                 proxy_url
                 and urlsplit(proxy_url).scheme.lower() == "socks5h"
-                and default_route.reason != "HLS or DASH manifest"
+                and default_route.engine == "aria2c"
             ):
                 route = self.router.route(task["url"], engine="builtin")
             else:
                 route = default_route
-            engines_to_try = tuple(dict.fromkeys((task["engine"], route.engine, *route.fallbacks)))
+            engines_to_try = [task["engine"]]
+            if task["engine"] == route.engine or task["engine"] not in PAGE_ENGINES:
+                engines_to_try.extend((route.engine, *route.fallbacks))
+            if request_headers:
+                # These engines cannot receive session headers safely.
+                engines_to_try = [
+                    name for name in engines_to_try if name not in {"aria2c", "wget"}
+                ] or ["builtin"]
+            engines_to_try = list(dict.fromkeys(engines_to_try))
+            http_headers = {
+                name: value
+                for name, value in (
+                    ("Referer", task.get("referer")), ("User-Agent", task.get("user_agent"))
+                )
+                if value and name.lower() not in {key.lower() for key in request_headers}
+            }
+            http_headers.update(request_headers)
             result: Path | None = None
             failures: list[str] = []
             resume_state = {
@@ -442,11 +532,11 @@ class QueueManager:
                             directory,
                             filename=task.get("filename") or task["title"],
                             proxy=proxy_url,
-                            headers=request_headers,
+                            headers=http_headers,
                             speed_limit=self.config.speed_limit_bytes,
                             progress=report_progress,
                             chunk_progress=report_chunk,
-                            state_callback=persist_state,
+                            state_callback=persist_http_state,
                             resume_state=resume_state,
                             control=control,
                         )
@@ -470,6 +560,10 @@ class QueueManager:
                     else:
                         failures.append(f"{candidate}: executable not installed")
                         continue
+                    if candidate in {"builtin", "wget"} and task.get("filename"):
+                        result = _replace_abandoned_aria2_file(
+                            directory / task["filename"], result
+                        )
                     break
                 except DownloadPaused:
                     raise
@@ -506,10 +600,23 @@ class QueueManager:
                     else "paused"
                 )
                 db.execute(
-                    "UPDATE downloads SET status=?,speed_bytes=0,updated_at=? WHERE id=?",
-                    (next_status, time.time(), identifier),
+                    """UPDATE downloads SET status=?,speed_bytes=0,etag=COALESCE(?,etag),
+                       updated_at=? WHERE id=?""",
+                    (next_status, validators["etag"] or None, time.time(), identifier),
                 )
             return {**task, "status": next_status}
+        except asyncio.CancelledError:
+            # Ctrl+C: stop transfer threads and leave the item resumable.
+            control.pause()
+            with self._control_lock:
+                self._controls.pop(identifier, None)
+            with self._connect() as db:
+                db.execute(
+                    """UPDATE downloads SET status='queued',speed_bytes=0,
+                       etag=COALESCE(?,etag),updated_at=? WHERE id=?""",
+                    (validators["etag"] or None, time.time(), identifier),
+                )
+            raise
         except Exception as exc:
             with self._connect() as db:
                 db.execute(
@@ -518,7 +625,7 @@ class QueueManager:
                 )
             with self._control_lock:
                 self._controls.pop(identifier, None)
-            raise
+            raise DownloadFailed({**task, "status": "failed"}, str(exc)) from exc
 
     async def run_queue(
         self,
@@ -526,18 +633,36 @@ class QueueManager:
         chunk_progress: QueueChunkCallback | None = None,
         *,
         scheduled_only: bool = False,
+        on_result: Callable[[dict[str, Any]], None] | None = None,
     ) -> list[dict[str, Any]]:
-        completed = []
+        """Run every ready item; a failed item is reported and does not stop the rest."""
+        results = []
         while True:
-            result = await self.run_next(
-                progress, chunk_progress, scheduled_only=scheduled_only
-            )
+            try:
+                result = await self.run_next(
+                    progress, chunk_progress, scheduled_only=scheduled_only
+                )
+            except DownloadFailed as exc:
+                result = {**exc.task, "error": str(exc)}
             if result is None:
-                return completed
-            completed.append(result)
+                return results
+            results.append(result)
+            if on_result:
+                on_result(result)
 
     def export_queue(self, path: str | Path) -> None:
         Path(path).write_text(json.dumps(self.list(), indent=2), encoding="utf-8")
+
+
+def _replace_abandoned_aria2_file(wanted: Path, result: Path) -> Path:
+    """Drop aria2's unfinished file once another engine completed the download."""
+    control = aria2_control_file(wanted)
+    if result == wanted or not control.exists():
+        return result
+    wanted.unlink(missing_ok=True)
+    control.unlink(missing_ok=True)
+    result.replace(wanted)
+    return wanted
 
 
 def _decode_chunk_map(value: str | list | None) -> list[dict]:

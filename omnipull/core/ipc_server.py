@@ -290,7 +290,7 @@ def _show_confirmation(message: dict[str, Any]) -> dict[str, Any]:
     }
     config = ConfigStore().load()
     connection = http.client.HTTPConnection(
-        config.rpc_host, config.rpc_port, timeout=0.4
+        config.rpc_host, config.rpc_port, timeout=5
     )
     try:
         connection.request(

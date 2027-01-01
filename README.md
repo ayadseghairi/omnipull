@@ -112,7 +112,7 @@ Install optional media engines separately using their official project instructi
 
 ### Browser extensions
 
-Load `extensions/chromium` as an unpacked extension in Chromium, Brave, or Edge, or load `extensions/firefox` temporarily/permanently in Firefox. The Linux installer registers the Native Messaging host. Choosing a link or detected stream opens a confirmation dialog where the filename, format, category, destination, and start/queue action can be reviewed. Optional browser-download interception is off by default; when enabled, the browser transfer is paused until the dialog is accepted or canceled.
+Load `extensions/chromium` as an unpacked extension in Chromium, Brave, or Edge, or load `extensions/firefox` temporarily/permanently in Firefox. The Linux installer registers the Native Messaging host. Choosing a link or detected stream opens a confirmation dialog where the filename, format, category, destination, and start/queue action can be reviewed. Optional browser-download interception is off by default; when enabled, the browser transfer is canceled once OmniPull opens its dialog (canceling the dialog cancels the download), and resumes in the browser if OmniPull cannot be reached.
 
 The Linux installer copies both extension bundles to `$XDG_DATA_HOME/omnipull/extensions` (or `~/.local/share/omnipull/extensions` when unset); the GUI's **Browser extension** action opens that installed directory.
 

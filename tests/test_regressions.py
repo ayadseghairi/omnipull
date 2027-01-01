@@ -1,0 +1,327 @@
+"""Regression tests for data loss and false-success bugs, using a real local server."""
+
+import asyncio
+import json
+import os
+import shutil
+import subprocess
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+import pytest
+
+from omnipull.core import engines as engines_module
+from omnipull.core import queue_manager as queue_module
+from omnipull.core.config import AppConfig
+from omnipull.core.engines import EngineError, safe_filename
+from omnipull.core.queue_manager import QueueManager
+from omnipull.core.router import URLRouter
+
+CONTENT = os.urandom(1024 * 1024) * 6
+PROJECT = Path(__file__).resolve().parents[1]
+
+
+class Site:
+    def __init__(self):
+        self.requests = []
+        self.delay = 0.0
+        site = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_HEAD(self):
+                self.respond(False)
+
+            def do_GET(self):
+                self.respond(True)
+
+            def respond(self, with_body):
+                site.requests.append((self.command, self.path, dict(self.headers)))
+                if self.path == "/missing.zip" or (
+                    self.path == "/referer.zip" and not self.headers.get("Referer")
+                ):
+                    self.send_error(404 if "missing" in self.path else 403)
+                    return
+                body = CONTENT
+                requested = self.headers.get("Range")
+                if requested:
+                    first, last = requested.removeprefix("bytes=").split("-")
+                    start, end = int(first), int(last) if last else len(CONTENT) - 1
+                    body = CONTENT[start : end + 1]
+                    self.send_response(206)
+                    self.send_header("Content-Range", f"bytes {start}-{end}/{len(CONTENT)}")
+                else:
+                    self.send_response(200)
+                self.send_header("Accept-Ranges", "bytes")
+                self.send_header("ETag", '"stable"')
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                if not with_body:
+                    return
+                try:
+                    for offset in range(0, len(body), 65536):
+                        self.wfile.write(body[offset : offset + 65536])
+                        time.sleep(site.delay)
+                except OSError:
+                    pass
+
+            def log_message(self, _format, *_args):
+                return
+
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.url = f"http://127.0.0.1:{self.server.server_port}"
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+
+
+@pytest.fixture
+def site(monkeypatch):
+    for module in (engines_module, queue_module):
+        monkeypatch.setattr(module, "validate_download_url", lambda value: value)
+    instance = Site()
+    yield instance
+    instance.server.shutdown()
+    instance.server.server_close()
+
+
+@pytest.fixture
+def manager(tmp_path):
+    config = AppConfig(
+        database_path=str(tmp_path / "queue.sqlite3"),
+        download_directory=str(tmp_path / "downloads"),
+    )
+    return QueueManager(config.database_path, config)
+
+
+def item(manager, identifier):
+    return next(entry for entry in manager.list() if entry["id"] == identifier)
+
+
+def start_then(manager, identifier, action, minimum=1):
+    """Run the queue in a thread and call action once bytes have arrived."""
+    worker = threading.Thread(target=lambda: asyncio.run(manager.run_queue()))
+    worker.start()
+    deadline = time.monotonic() + 10
+    while item(manager, identifier)["bytes_received"] < minimum:
+        assert time.monotonic() < deadline
+        time.sleep(0.02)
+    action()
+    worker.join(timeout=20)
+    assert not worker.is_alive()
+
+
+@pytest.mark.parametrize("engine", ["aria2c", "wget", "builtin"])
+def test_existing_file_with_the_same_name_is_never_modified(site, manager, tmp_path, engine):
+    if engine != "builtin" and not shutil.which(engine):
+        pytest.skip(f"{engine} is not installed")
+    folder = tmp_path / "downloads" / "Documents"
+    folder.mkdir(parents=True)
+    existing = folder / "file.bin"
+    existing.write_bytes(b"A" * 1_500_000)
+    identifier = manager.enqueue(f"{site.url}/file.bin", engine=engine)
+    asyncio.run(manager.run_queue())
+    result = item(manager, identifier)
+    assert existing.read_bytes() == b"A" * 1_500_000
+    assert result["status"] == "completed"
+    assert result["filename"] == "file (1).bin"
+    assert result["total_bytes"] == len(CONTENT)
+    assert (folder / result["filename"]).read_bytes() == CONTENT
+
+
+@pytest.mark.skipif(not shutil.which("aria2c"), reason="aria2c is not installed")
+def test_aria2_pause_resumes_the_same_file(site, manager, tmp_path):
+    site.delay = 0.1
+    identifier = manager.enqueue(f"{site.url}/file.bin", engine="aria2c")
+    start_then(manager, identifier, lambda: manager.set_status(identifier, "paused"))
+    assert item(manager, identifier)["status"] == "paused"
+    site.delay = 0.0
+    manager.set_status(identifier, "queued")
+    asyncio.run(manager.run_queue())
+    files = list((tmp_path / "downloads" / "Documents").iterdir())
+    assert [path.name for path in files] == ["file.bin"]
+    assert files[0].read_bytes() == CONTENT
+
+
+def test_page_urls_do_not_become_filenames(site, manager):
+    for video in ("one", "two"):
+        manager.enqueue(f"https://www.youtube.com/watch?v={video}")
+    assert [entry["filename"] for entry in manager.list()] == [None, None]
+    assert {entry["category"] for entry in manager.list()} == {"Video"}
+
+
+def test_media_items_with_equal_names_get_distinct_names(site, manager, monkeypatch):
+    names = []
+
+    async def download(_engine, _url, directory, *, filename, **_kwargs):
+        names.append(filename)
+        directory.mkdir(parents=True, exist_ok=True)
+        target = directory / f"{Path(filename).stem}.mkv"
+        target.write_bytes(b"video")
+        return target
+
+    monkeypatch.setattr(manager.engines, "available", lambda _name: True)
+    monkeypatch.setattr(manager.engines, "download", download)
+    for video in ("one", "two"):
+        manager.enqueue(f"https://youtu.be/{video}", filename="Clip.mp4")
+    asyncio.run(manager.run_queue())
+    assert names == ["Clip.mp4", "Clip (1).mp4"]
+
+
+@pytest.mark.parametrize("engine", ["auto", "yt-dlp"])
+@pytest.mark.parametrize("url", ["https://youtu.be/private", "https://video.example/private"])
+def test_failed_media_engine_never_saves_the_page(site, manager, monkeypatch, engine, url):
+    if engine == "auto" and "example" in url:
+        pytest.skip("routed to direct downloaders")
+    attempted = []
+
+    async def download(name, *_args, **_kwargs):
+        attempted.append(name)
+        raise EngineError("Private video")
+
+    monkeypatch.setattr(manager.engines, "available", lambda _name: True)
+    monkeypatch.setattr(manager.engines, "download", download)
+    monkeypatch.setattr(
+        manager.http, "download", lambda *_a, **_k: pytest.fail("page was downloaded")
+    )
+    identifier = manager.enqueue(url, engine=engine)
+    asyncio.run(manager.run_queue())
+    assert attempted == ["yt-dlp"]
+    assert item(manager, identifier)["status"] == "failed"
+
+
+def test_router_matches_whole_domains_only():
+    for url in ("https://www.dropbox.com/a.zip", "https://www.fedex.com/a.pdf"):
+        assert URLRouter().route(url).engine == "aria2c"
+
+
+def test_failed_item_does_not_stop_the_queue(site, manager):
+    broken = manager.enqueue(f"{site.url}/missing.zip", engine="builtin", priority=5)
+    healthy = manager.enqueue(f"{site.url}/good.zip", engine="builtin")
+    reported = []
+    results = asyncio.run(manager.run_queue(on_result=reported.append))
+    assert [entry["status"] for entry in results] == ["failed", "completed"]
+    assert reported == results
+    assert item(manager, broken)["status"] == "failed"
+    assert item(manager, healthy)["status"] == "completed"
+
+
+def test_builtin_resume_keeps_partial_data(site, manager, tmp_path):
+    site.delay = 0.1
+    identifier = manager.enqueue(f"{site.url}/file.bin", engine="builtin")
+    start_then(manager, identifier, lambda: manager.set_status(identifier, "paused"), 1_000_000)
+    paused = item(manager, identifier)
+    assert paused["status"] == "paused"
+    assert paused["etag"] == '"stable"'
+    folder = tmp_path / "downloads" / "Documents"
+    kept = sum(path.stat().st_size for path in folder.rglob("*.part"))
+    assert kept > 0
+    site.delay = 0.0
+    site.requests.clear()
+    manager.set_status(identifier, "queued")
+    asyncio.run(manager.run_queue())
+    fetched = 0
+    for method, _path, headers in site.requests:
+        if method == "GET":
+            first, last = headers["Range"].removeprefix("bytes=").split("-")
+            fetched += int(last) - int(first) + 1
+    assert fetched == len(CONTENT) - kept
+    assert (folder / "file.bin").read_bytes() == CONTENT
+
+
+def test_resume_discards_parts_when_segment_count_changes(site, manager, tmp_path):
+    site.delay = 0.1
+    identifier = manager.enqueue(f"{site.url}/file.bin", engine="builtin")
+    start_then(manager, identifier, lambda: manager.set_status(identifier, "paused"))
+    site.delay = 0.0
+    manager.http.segments = 5
+    manager.set_status(identifier, "queued")
+    asyncio.run(manager.run_queue())
+    assert (tmp_path / "downloads/Documents/file.bin").read_bytes() == CONTENT
+
+
+def test_interrupted_run_leaves_item_queued(site, manager):
+    site.delay = 0.1
+    identifier = manager.enqueue(f"{site.url}/file.bin", engine="builtin")
+
+    async def interrupt():
+        task = asyncio.create_task(manager.run_queue())
+        while not item(manager, identifier)["bytes_received"]:
+            await asyncio.sleep(0.02)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    asyncio.run(interrupt())
+    assert item(manager, identifier)["status"] == "queued"
+
+
+@pytest.mark.parametrize("engine", ["aria2c", "wget", "builtin"])
+def test_referer_and_user_agent_reach_every_direct_engine(site, manager, engine):
+    if engine != "builtin" and not shutil.which(engine):
+        pytest.skip(f"{engine} is not installed")
+    identifier = manager.enqueue(
+        f"{site.url}/referer.zip", engine=engine,
+        referer="https://example.org/page", user_agent="Browser/1.0",
+    )
+    asyncio.run(manager.run_queue())
+    assert item(manager, identifier)["status"] == "completed"
+    assert all(headers["User-Agent"] == "Browser/1.0" for _m, _p, headers in site.requests)
+
+
+def test_speed_limit_is_respected(site, manager):
+    manager.config.speed_limit_bytes = 1_500_000
+    manager.enqueue(f"{site.url}/file.bin", engine="builtin")
+    started = time.monotonic()
+    asyncio.run(manager.run_queue())
+    assert time.monotonic() - started > 3.5
+
+
+def test_arabic_names_are_decoded_and_fit_the_filesystem(site, manager):
+    manager.enqueue("https://example.org/%D9%85%D9%84%D9%81.zip")
+    assert manager.list()[0]["filename"] == "ملف.zip"
+    long_name = safe_filename("ملف" * 100 + ".zip")
+    assert long_name.endswith(".zip")
+    assert len(long_name.encode("utf-8")) <= 220
+
+
+@pytest.mark.skipif(not shutil.which("node"), reason="node is not installed")
+@pytest.mark.parametrize("browser", ["chromium", "firefox"])
+@pytest.mark.parametrize(
+    ("reply", "expected"),
+    [
+        ({"ok": True, "status": "confirmation_opened"}, ["pause", "cancel"]),
+        ({"ok": False, "error": "offline"}, ["pause", "resume"]),
+    ],
+)
+def test_intercepted_download_runs_in_one_place_only(tmp_path, browser, reply, expected):
+    harness = tmp_path / "harness.js"
+    harness.write_text(
+        """
+const fs = require("fs"), vm = require("vm");
+const [source, reply] = [process.argv[2], JSON.parse(process.argv[3])];
+const calls = [], none = { addListener() {} };
+let created;
+const record = (name) => async () => { calls.push(name); };
+const api = {
+  storage: { local: { get: async () => ({ interceptDownloads: true }), set: async () => {} } },
+  runtime: { id: "x", onInstalled: none, onMessage: none,
+    sendNativeMessage: (_h, _m, done) => done ? done(reply) : Promise.resolve(reply) },
+  contextMenus: { onClicked: none }, menus: { onClicked: none },
+  webRequest: { onHeadersReceived: none, onCompleted: none },
+  downloads: { onCreated: { addListener(f) { created = f; } },
+    pause: record("pause"), resume: record("resume"), cancel: record("cancel") }
+};
+const context = { chrome: api, URL, AbortController, setTimeout, clearTimeout, console,
+  fetch: async () => ({ ok: reply.ok, json: async () => reply }) };
+vm.runInNewContext(fs.readFileSync(source, "utf8"), context);
+created({ id: 1, url: "https://example.org/a.zip", filename: "" })
+  .then(() => console.log(JSON.stringify(calls)));
+""",
+        encoding="utf-8",
+    )
+    source = PROJECT / "extensions" / browser / "background.js"
+    output = subprocess.run(
+        ["node", str(harness), str(source), json.dumps(reply)],
+        capture_output=True, text=True, check=True, timeout=20,
+    )
+    assert json.loads(output.stdout) == expected
