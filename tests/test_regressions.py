@@ -564,8 +564,12 @@ def test_queue_runs_several_items_at_once(local_urls, manager):
         manager.config.max_concurrent = 3
         manager.http.segments = 1
         identifiers = [manager.enqueue(site.url, filename=f"{index}.zip") for index in range(4)]
-        asyncio.run(manager.run_queue())
-    assert site.peak == 3
+        running = []
+        asyncio.run(manager.run_queue(
+            progress=lambda *_state: running.append(len(manager.list(status="downloading")))
+        ))
+    # Counted in the queue: the server closes a connection after the client is done.
+    assert max(running) == 3
     assert {item(manager, entry)["status"] for entry in identifiers} == {"completed"}
 
 
