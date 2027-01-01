@@ -18,7 +18,21 @@ PALETTE = {
 
 APP_STYLESHEET = """
 * { color: #FAFAF9; font-family: Inter, "Segoe UI", sans-serif; font-size: 13px; }
-QMainWindow, QDialog { background: transparent; }
+QMainWindow { background: transparent; }
+QDialog, QMessageBox { background: #171412; }
+QMenu {
+  background: #1C1917; border: 1px solid rgba(239, 68, 68, 90); padding: 5px;
+}
+QMenu::item { padding: 7px 26px; border-radius: 5px; background: transparent; }
+QMenu::item:selected { background: #7F1D1D; }
+QMenu::item:disabled { color: #78716C; }
+QMenu::separator { height: 1px; background: rgba(255, 255, 255, 24); margin: 4px 8px; }
+QHeaderView, QTableCornerButton::section { background: rgba(41, 37, 36, 210); border: 0; }
+QTabWidget::pane { border: 1px solid rgba(255, 255, 255, 24); border-radius: 8px; }
+QTabBar::tab { background: #1C1917; padding: 8px 16px; }
+QTabBar::tab:selected { background: #7F1D1D; }
+QPlainTextEdit, QCalendarWidget QWidget { background: #1C1917; }
+QPushButton:disabled, QComboBox:disabled, QLineEdit:disabled { color: #78716C; }
 QFrame#glassRoot {
   background: rgba(12, 10, 9, 224);
   border: 1px solid rgba(239, 68, 68, 72);
@@ -94,6 +108,9 @@ QProgressBar::chunk {
 QScrollBar:vertical { width: 9px; background: transparent; margin: 3px; }
 QScrollBar::handle:vertical { background: rgba(252, 165, 165, 90); border-radius: 4px; min-height: 24px; }
 QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height: 0; }
+QScrollBar:horizontal { height: 9px; background: transparent; margin: 3px; }
+QScrollBar::handle:horizontal { background: rgba(252, 165, 165, 90); border-radius: 4px; min-width: 24px; }
+QScrollBar::add-line:horizontal, QScrollBar::sub-line:horizontal { width: 0; }
 QLabel#mutedLabel { color: #A8A29E; }
 QLabel#sectionTitle { color: #F5F5F4; font-size: 14px; font-weight: 700; }
 QLabel#engineBadge { border-radius: 7px; padding: 3px 7px; font-size: 11px; font-weight: 700; }

@@ -346,6 +346,9 @@ class DownloadConfirmDialog(QDialog):
         self._add_field("resume_support", self.resume_badge)
         self._add_field("engine", self.engine)
         self._add_field("format", self.format_selector)
+        if not (is_media_engine or self.is_manifest):
+            # Quality profiles do not apply to ordinary files.
+            self.form.setRowVisible(self.format_selector, False)
         self._add_field("category", self.category)
         self._add_field("destination", destination_row)
         root.addLayout(self.form)

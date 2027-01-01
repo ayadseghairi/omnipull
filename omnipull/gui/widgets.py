@@ -14,7 +14,7 @@ from PySide6.QtGui import QColor, QLinearGradient, QPainter, QPainterPath, QPen,
 from PySide6.QtSvg import QSvgRenderer
 from PySide6.QtWidgets import (
     QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFormLayout, QFrame,
-    QHBoxLayout, QLabel, QLineEdit, QListWidget, QMessageBox, QProgressBar,
+    QHBoxLayout, QLabel, QLineEdit, QMessageBox, QPlainTextEdit, QProgressBar,
     QPushButton, QSpinBox, QTabWidget, QTableWidget, QTableWidgetItem,
     QVBoxLayout, QWidget,
 )
@@ -251,30 +251,21 @@ class BatchGrabberDialog(QDialog):
         layout = QVBoxLayout(self)
         self.instruction = QLabel()
         layout.addWidget(self.instruction)
-        self.links = QListWidget()
-        self.links.setAcceptDrops(True)
+        self.links = QPlainTextEdit()
+        self.links.setLineWrapMode(QPlainTextEdit.LineWrapMode.NoWrap)
         layout.addWidget(self.links)
-        self.input = QLineEdit()
-        self.add_button = QPushButton()
-        self.add_button.clicked.connect(self._add)
-        row = QHBoxLayout()
-        row.addWidget(self.input, 1)
-        row.addWidget(self.add_button)
-        layout.addLayout(row)
         buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Cancel | QDialogButtonBox.StandardButton.Ok)
         self.buttons = buttons
         buttons.accepted.connect(self.accept)
         buttons.rejected.connect(self.reject)
         layout.addWidget(buttons)
-        self.links.setAcceptDrops(False)
         self.retranslate_ui()
 
     def retranslate_ui(self) -> None:
         self.setWindowTitle(self.i18n.t("dialogs.batch.title"))
         self.instruction.setText(self.i18n.t("dialogs.batch.instruction"))
         self.links.setToolTip(self.i18n.t("widgets.batch_links_tooltip"))
-        self.input.setPlaceholderText(self.i18n.t("dialogs.batch.input_placeholder"))
-        self.add_button.setText(self.i18n.t("dialogs.batch.add_link"))
+        self.links.setPlaceholderText(self.i18n.t("dialogs.batch.input_placeholder"))
         self.buttons.button(QDialogButtonBox.StandardButton.Cancel).setText(
             self.i18n.t("common.cancel")
         )
@@ -282,14 +273,9 @@ class BatchGrabberDialog(QDialog):
             self.i18n.t("common.ok")
         )
 
-    def _add(self) -> None:
-        value = self.input.text().strip()
-        if value and value not in [self.links.item(i).text() for i in range(self.links.count())]:
-            self.links.addItem(value)
-            self.input.clear()
-
     def urls(self) -> list[str]:
-        return [self.links.item(i).text() for i in range(self.links.count())]
+        lines = (line.strip() for line in self.links.toPlainText().splitlines())
+        return list(dict.fromkeys(line for line in lines if line))
 
 
 class ChecksumDialog(QDialog):

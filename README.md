@@ -28,7 +28,7 @@ OmniPull is an open-source download queue and desktop companion. It routes suppo
 - Chromium/Brave/Edge and Firefox extensions with an IDM-style confirmation window, media-page detection, optional download interception, and recent media URL detection.
 - Page Grabber scans rendered pages with an optional Playwright/system-browser engine, filters discovered video, audio, image, document, and archive assets, and queues selected files with page-session headers held only in memory.
 - HTTP(S), SOCKS5, and SOCKS5-with-remote-DNS proxy settings are shared with the built-in downloader and command-line engines that support the selected proxy protocol; credentials are masked in the GUI and never included in the queue database.
-- Checksum calculation, safe archive extraction, EBU R128 normalization via ffmpeg, audio tags via Mutagen, M3U playlists, and Jellyfin/Kodi-style NFO output.
+- Checksum verification from the desktop app. Archive extraction, EBU R128 normalization, audio tags, M3U and NFO output are available as Python library functions only.
 
 ## Screenshots
 

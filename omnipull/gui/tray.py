@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from PySide6.QtGui import QAction
-from PySide6.QtWidgets import QApplication, QMenu, QSystemTrayIcon
+from PySide6.QtWidgets import QMenu, QSystemTrayIcon
 
 from omnipull.core.i18n import I18nManager
 from omnipull.gui.icons import application_icon
@@ -29,7 +29,7 @@ class OmniPullTray:
         self.clipboard_action.setCheckable(True)
         self.clipboard_action.toggled.connect(on_clipboard)
         self.quit_action = QAction(window)
-        self.quit_action.triggered.connect(QApplication.quit)
+        self.quit_action.triggered.connect(window.close)
         for action in (
             self.show_action,
             self.paste_action,

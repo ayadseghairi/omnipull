@@ -156,7 +156,7 @@
     document.documentElement.append(host);
 
     const overlay = {
-      host, button, label, hovered: video.matches(":hover"), hideTimer: 0
+      host, button, label, hovered: video.matches(":hover"), hideTimer: 0, loadStartedAt: 0
     };
     overlays.set(video, overlay);
     videoSet.add(video);
@@ -171,6 +171,7 @@
         scheduleUpdate();
       }, 2500);
     });
+    video.addEventListener("loadstart", () => { overlay.loadStartedAt = Date.now(); });
     video.addEventListener("play", scheduleUpdate);
     video.addEventListener("pause", scheduleUpdate);
     host.addEventListener("pointerenter", () => {
@@ -191,14 +192,17 @@
       label.textContent = navigator.language.toLowerCase().startsWith("ar") ? "جارٍ الفتح…" : "Opening…";
       try {
         const pageUrl = window.location.href;
-        const streams = await api.runtime.sendMessage({
+        // A player with its own file address needs no guessing.
+        const direct = downloadUrl(video);
+        const streams = direct !== pageUrl ? null : await api.runtime.sendMessage({
           action: "GET_TAB_STREAMS",
-          pageUrl
+          pageUrl,
+          loadStartedAt: overlay.loadStartedAt
         });
         const stream = streams?.streams?.[0] || null;
         const response = await api.runtime.sendMessage({
           action: "confirm",
-          url: isExtractorPage(pageUrl) ? pageUrl : stream?.url || downloadUrl(video),
+          url: isExtractorPage(pageUrl) ? pageUrl : stream?.url || direct,
           title: cleanPageTitle(stream?.title || document.title),
           pageUrl,
           referer: pageUrl,

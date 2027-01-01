@@ -55,7 +55,8 @@
     "about": "About",
     "minimize": "Minimize",
     "toggle_maximize": "Toggle maximize",
-    "close": "Close OmniPull"
+    "close": "Close OmniPull",
+    "start_queue": "Start queue"
   },
   "categories": {
     "downloads": "DOWNLOADS",
@@ -238,7 +239,14 @@
       "folder_missing": "Browser extension files were not found at {path}.",
       "download_title": "Download error",
       "language_title": "Could not save language",
-      "language_save": "The language preference could not be saved: {error}"
+      "language_save": "The language preference could not be saved: {error}",
+      "file_moved": "The file is no longer there. It may have been moved or deleted:\n{path}"
+    },
+    "close": {
+      "title": "Downloads in progress",
+      "message": "Downloads are still running. If you quit they are paused and can be resumed later.",
+      "quit": "Pause and quit",
+      "stay": "Keep downloading"
     }
   },
   "tray": {
@@ -294,7 +302,8 @@
     "copy_url": "Copy Source URL",
     "verify_checksum": "Verify Checksum (SHA256 / MD5)",
     "remove": "Remove from List",
-    "delete_file": "Delete File from Disk"
+    "delete_file": "Delete File from Disk",
+    "redownload": "Download again"
   },
   "cli": {
     "description": "Cross-platform download manager",

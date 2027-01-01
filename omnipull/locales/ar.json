@@ -55,7 +55,8 @@
     "about": "حول",
     "minimize": "تصغير",
     "toggle_maximize": "تبديل التكبير",
-    "close": "إغلاق OmniPull"
+    "close": "إغلاق OmniPull",
+    "start_queue": "بدء القائمة"
   },
   "categories": {
     "downloads": "التنزيلات",
@@ -238,7 +239,14 @@
       "folder_missing": "لم يتم العثور على ملفات امتداد المتصفح في {path}.",
       "download_title": "خطأ في التنزيل",
       "language_title": "تعذر حفظ اللغة",
-      "language_save": "تعذر حفظ تفضيل اللغة: {error}"
+      "language_save": "تعذر حفظ تفضيل اللغة: {error}",
+      "file_moved": "لم يعد الملف في مكانه، ربما نُقل أو حُذف:\n{path}"
+    },
+    "close": {
+      "title": "تنزيلات جارية",
+      "message": "توجد تنزيلات جارية. إذا خرجت ستتوقف مؤقتاً ويمكنك استئنافها لاحقاً.",
+      "quit": "إيقاف مؤقت وخروج",
+      "stay": "متابعة التنزيل"
     }
   },
   "tray": {
@@ -294,7 +302,8 @@
     "copy_url": "نسخ رابط المصدر",
     "verify_checksum": "التحقق من البصمة (SHA256 / MD5)",
     "remove": "إزالة من القائمة",
-    "delete_file": "حذف الملف من القرص"
+    "delete_file": "حذف الملف من القرص",
+    "redownload": "تنزيل من جديد"
   },
   "cli": {
     "description": "مدير تنزيلات متعدد المنصات",

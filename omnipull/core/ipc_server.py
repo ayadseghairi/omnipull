@@ -310,7 +310,8 @@ def _show_confirmation(message: dict[str, Any]) -> dict[str, Any]:
     finally:
         connection.close()
 
-    if response is not None:
+    # 503 means a headless `omnipull --serve` holds the port: open the GUI instead.
+    if response is not None and response.status != 503:
         if response.status == 200:
             result = json.loads(response_body)
             if isinstance(result, dict):
