@@ -199,3 +199,57 @@ def test_settings_save_queue_options(window):
     saved = window.store.load()
     assert (saved.max_concurrent, saved.speed_limit_bytes, saved.sponsorblock) == (5, 262144, True)
     assert window.manager.http.limiter.limit == 262144
+
+
+def grid(window):
+    return [state.status for state in window.chunk_grid._states]
+
+
+def test_chunk_panel_follows_a_running_media_download(window, monkeypatch):
+    """Engines without real pieces, such as yt-dlp, must still move the cells."""
+    add_completed(window, "older.zip")
+    window._select_row(0)
+    manager = window.manager
+    identifier = manager.enqueue("https://youtu.be/example", filename="clip.mkv")
+    manager.request_start(identifier)
+    target = os.path.join(window.config.download_directory, "clip.mkv")
+
+    async def download(_engine, _url, _directory, *, progress, **_options):
+        import asyncio
+        from pathlib import Path
+
+        for received in (1000, 8000, 12000):
+            progress(received, 16000, 500.0)
+            await asyncio.sleep(0.15)
+        Path(target).write_bytes(b"x" * 16000)
+        return Path(target)
+
+    monkeypatch.setattr(manager.engines, "available", lambda _engine: True)
+    monkeypatch.setattr(manager.engines, "download", download)
+    seen = []
+    window.start_queue()
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline and manager.list()[-1]["status"] != "completed":
+        process(0.02)
+        if window._selected_id() == identifier:
+            seen.append((grid(window).count("completed"), "downloading" in grid(window)))
+    process(0.2)
+    assert (8, True) in seen and (12, True) in seen
+    assert window._selected_id() == identifier
+    assert set(grid(window)) == {"completed"}
+    assert window.threads_table.item(0, 1).text() == window.i18n.t("states.completed")
+
+
+def test_old_completed_items_show_completed_cells(window):
+    add_completed(window, "older.zip")
+    window._select_row(0)
+    assert set(grid(window)) == {"completed"}
+
+
+def test_selection_follows_the_item_when_rows_move(window):
+    add_completed(window, "one.zip")
+    watched = add_completed(window, "two.zip")
+    window._select_id(watched)
+    window.manager.enqueue("https://example.org/first.zip", priority=9)
+    window.refresh()
+    assert window._selected_id() == watched

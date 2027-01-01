@@ -323,35 +323,85 @@ api.webRequest.onCompleted.addListener(
   { urls: ["http://*/*", "https://*/*"] }
 );
 
-api.downloads.onCreated.addListener(async (item) => {
+// Chromium shows its own download bubble for every download. Hide it while OmniPull
+// takes the downloads over, except for those that stay in the browser.
+async function updateDownloadUi(change = {}) {
+  if (!api.downloads.setUiOptions) return;
   const { interceptDownloads = false } = await api.storage.local.get("interceptDownloads");
-  if (!interceptDownloads || !/^https?:/i.test(item.url) || isNoiseMediaUrl(item.url)) return;
-  let paused = false;
+  const stored = await session.get("browserDownloads");
+  const kept = new Set(stored.browserDownloads || []);
+  if (change.keep !== undefined) kept.add(change.keep);
+  if (change.ended !== undefined) kept.delete(change.ended);
+  await session.set({ browserDownloads: [...kept] });
+  await api.downloads.setUiOptions({ enabled: !interceptDownloads || kept.size > 0 });
+}
+
+let uiUpdates = Promise.resolve();
+function refreshDownloadUi(change) {
+  uiUpdates = uiUpdates
+    .then(() => updateDownloadUi(change))
+    .catch((error) => console.warn("Download UI:", error.message));
+}
+
+// Returns true when OmniPull owns the download and the browser copy is gone.
+async function handOffDownload(item) {
+  const { interceptDownloads = false } = await api.storage.local.get("interceptDownloads");
+  if (!interceptDownloads) return false;
+  if (!/^https?:/i.test(item.url) || isNoiseMediaUrl(item.url)) {
+    refreshDownloadUi({ keep: item.id });
+    return false;
+  }
   try {
-    await api.downloads.pause(item.id);
-    paused = true;
-    const decision = await sendToNative(item.url, item.filename || item.url, {
+    const filename = String(item.filename || "").split(/[\\/]/).pop();
+    const decision = await sendToNative(item.url, filename, {
       referer: item.referrer || "",
       size_bytes: Number.isSafeInteger(item.fileSize) && item.fileSize > 0 ? item.fileSize : 0,
       resumable: false
     });
-    // OmniPull now owns the request; resuming here would download the file twice.
     if (decision?.ok && HANDED_OFF_STATUSES.has(decision.status)) {
+      // Keeping the browser copy would download the file twice.
       await api.downloads.cancel(item.id);
-      return;
+      await api.downloads.erase({ id: item.id }).catch(() => {});
+      return true;
     }
-    await api.downloads.resume(item.id);
   } catch (error) {
-    if (paused) {
-      try {
-        await api.downloads.resume(item.id);
-      } catch (resumeError) {
-        console.warn("Could not resume browser download:", resumeError.message);
-      }
-    }
     console.warn("OmniPull native host:", error.message);
   }
+  refreshDownloadUi({ keep: item.id });
+  return false;
+}
+
+if (api.downloads.onDeterminingFilename) {
+  // Chromium waits for suggest() before it opens a "Save as" window.
+  api.downloads.onDeterminingFilename.addListener((item, suggest) => {
+    handOffDownload(item).then(
+      (owned) => { if (!owned) suggest(); },
+      () => suggest()
+    );
+    return true;
+  });
+} else {
+  api.downloads.onCreated.addListener(async (item) => {
+    const { interceptDownloads = false } = await api.storage.local.get("interceptDownloads");
+    if (!interceptDownloads) return;
+    const paused = await api.downloads.pause(item.id).then(() => true, () => false);
+    if (!await handOffDownload(item) && paused) {
+      await api.downloads.resume(item.id).catch((error) => {
+        console.warn("Could not resume browser download:", error.message);
+      });
+    }
+  });
+}
+
+api.downloads.onChanged.addListener((delta) => {
+  if (["complete", "interrupted"].includes(delta.state?.current)) {
+    refreshDownloadUi({ ended: delta.id });
+  }
 });
+api.storage.onChanged.addListener((changes, area) => {
+  if (area === "local" && changes.interceptDownloads) refreshDownloadUi();
+});
+refreshDownloadUi();
 
 function handleMessage(message, sender) {
   if (message?.action === "GET_TAB_STREAMS") {

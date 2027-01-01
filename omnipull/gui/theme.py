@@ -101,6 +101,7 @@ QProgressBar {
   background: rgba(255, 255, 255, 14); border: 0; border-radius: 5px;
   min-height: 9px; max-height: 9px; text-align: center;
 }
+QTableWidget QProgressBar { min-height: 0; max-height: 200px; margin: 11px 6px; }
 QProgressBar::chunk {
   border-radius: 5px;
   background: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #DC2626, stop:1 #F97316);

@@ -73,6 +73,11 @@ class SpeedSparkline(QWidget):
         self.samples: deque[float] = deque(maxlen=72)
         self.setMinimumSize(190, 62)
 
+    def set_history(self, values: list[float]) -> None:
+        self.samples.clear()
+        self.samples.extend(values)
+        self.update()
+
     def push(self, bytes_per_second: float) -> None:
         self.samples.append(max(0.0, bytes_per_second))
         self.update()
