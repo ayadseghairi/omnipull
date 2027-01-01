@@ -78,6 +78,7 @@ def format_eta(seconds: float) -> str:
 
 class QueueWorker(QThread):
     finished_queue = Signal(object)
+    item_finished = Signal(object)
     failed = Signal(str)
     progress = Signal(str, int, int, float)
     chunk = Signal(str, int, str, int, int, float, bool)
@@ -97,6 +98,7 @@ class QueueWorker(QThread):
                     chunk_progress=lambda item_id, index, state, done, total, speed, verified:
                     self.chunk.emit(item_id, index, state, done, total, speed, verified),
                     scheduled_only=self.scheduled_only,
+                    on_result=self.item_finished.emit,
                 )
             )
             self.finished_queue.emit(results)
@@ -221,6 +223,7 @@ class OmniPullWindow(QMainWindow):
         self._active_filter: tuple[str, str] = ("all", "")
         self._speed_history: dict[str, list[float]] = {}
         self._row_for_id: dict[str, int] = {}
+        self._started_ids: set[str] = set()
         self._chunk_count = max(16, min(32, self.config.max_segments))
         self._drag_origin = None
         self._clipboard_enabled = False
@@ -557,6 +560,7 @@ class OmniPullWindow(QMainWindow):
                 )
                 self.download_table.setCellWidget(row, 2, progress)
             else:
+                self.download_table.removeCellWidget(row, 2)
                 self.download_table.setItem(
                     row, 2, QTableWidgetItem(self.i18n.t(f"states.{status}"))
                 )
@@ -888,6 +892,10 @@ class OmniPullWindow(QMainWindow):
             self.chunk_grid.reset(self._chunk_count)
 
     def _update_progress(self, identifier: str, received: int, total: int, speed: float) -> None:
+        if identifier not in self._started_ids:
+            # The item was queued when the table was drawn; show it as active now.
+            self._started_ids.add(identifier)
+            self.refresh()
         self._speed_history.setdefault(identifier, []).append(speed)
         if len(self._speed_history[identifier]) > 72:
             self._speed_history[identifier].pop(0)
@@ -993,7 +1001,8 @@ class OmniPullWindow(QMainWindow):
         self.worker = QueueWorker(self.manager, scheduled_only=scheduled_only)
         self.worker.progress.connect(self._update_progress)
         self.worker.chunk.connect(self._update_chunk)
-        self.worker.finished_queue.connect(lambda _result: self.refresh())
+        self.worker.item_finished.connect(self._queue_item_finished)
+        self.worker.finished_queue.connect(self._queue_finished)
         self.worker.failed.connect(
             lambda message: QMessageBox.warning(
                 self, self.i18n.t("dialogs.errors.download_title"), message
@@ -1001,6 +1010,23 @@ class OmniPullWindow(QMainWindow):
         )
         self.worker.finished.connect(self._queue_worker_stopped)
         self.worker.start()
+
+    def _queue_item_finished(self, result: dict) -> None:
+        self._started_ids.discard(result["id"])
+        self.refresh()
+
+    def _queue_finished(self, results: list[dict]) -> None:
+        self.refresh()
+        failures = [item for item in results if item.get("status") == "failed"]
+        if failures:
+            QMessageBox.warning(
+                self,
+                self.i18n.t("dialogs.errors.download_title"),
+                "\n\n".join(
+                    f"{item.get('filename') or item['title']}\n{str(item.get('error'))[:600]}"
+                    for item in failures[:5]
+                ),
+            )
 
     def _schedule_next_wakeup(self) -> None:
         self.queue_timer.stop()
@@ -1514,7 +1540,7 @@ def _wake_existing_instance(config, confirmation: dict | None = None) -> bool:
     endpoint = "/api/confirm" if confirmation is not None else "/api/wake"
     payload = confirmation if confirmation is not None else {}
     connection = http.client.HTTPConnection(
-        config.rpc_host, config.rpc_port, timeout=0.4
+        config.rpc_host, config.rpc_port, timeout=5
     )
     try:
         connection.request(

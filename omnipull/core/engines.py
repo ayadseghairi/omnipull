@@ -12,6 +12,7 @@ import shutil
 import signal
 import socket
 import sys
+import tempfile
 import threading
 import time
 import urllib.error
@@ -26,6 +27,13 @@ from .router import is_hls_manifest_url
 ProgressCallback = Callable[[int, int, float], None]
 ChunkCallback = Callable[[int, str, int, int, float, bool], None]
 StateCallback = Callable[[dict], None]
+
+
+MAX_FILENAME_BYTES = 220
+MEDIA_SUFFIXES = {
+    ".mp4", ".m4v", ".mkv", ".webm", ".mov", ".avi", ".flv", ".ts", ".mp3", ".m4a",
+    ".aac", ".ogg", ".opus", ".flac", ".wav", ".m3u8", ".mpd",
+}
 
 
 def engine_executable(name: str) -> str | None:
@@ -61,7 +69,25 @@ class DownloadControl:
 
 def safe_filename(value: str) -> str:
     cleaned = re.sub(r"[\x00-\x1f<>:\"/\\|?*]+", "_", value).strip(" .")
-    return (cleaned or "download").lstrip(".")[:240]
+    return _limit_filename((cleaned or "download").lstrip("."))
+
+
+def _limit_filename(name: str) -> str:
+    """Filesystems limit names by bytes; leave room for partial-file suffixes."""
+    if len(name.encode("utf-8")) <= MAX_FILENAME_BYTES:
+        return name
+    suffix = Path(name).suffix
+    if len(suffix.encode("utf-8")) > 16:
+        suffix = ""
+    stem = name[: len(name) - len(suffix)] if suffix else name
+    budget = MAX_FILENAME_BYTES - len(suffix.encode("utf-8"))
+    return stem.encode("utf-8")[:budget].decode("utf-8", "ignore").rstrip(" .") + suffix
+
+
+def media_stem(filename: str) -> str:
+    """Drop a media extension only, so titles such as "Mr. Robot" stay intact."""
+    path = Path(filename)
+    return path.stem if path.suffix.lower() in MEDIA_SUFFIXES else filename
 
 
 def filename_from_url(url: str) -> str:
@@ -204,16 +230,24 @@ class EngineRunner:
         if engine == "aria2c":
             return await self._download_aria2(
                 url, directory, filename=filename, proxy=proxy, speed_limit=speed_limit,
-                control=control, progress=progress, chunk_progress=chunk_progress,
+                referer=referer, user_agent=user_agent, control=control, progress=progress, chunk_progress=chunk_progress,
             )
+        marker_directory: tempfile.TemporaryDirectory | None = None
+        wget_partial: Path | None = None
         if engine == "yt-dlp":
+            marker_directory = tempfile.TemporaryDirectory(prefix="omnipull-")
             args = [
                 "yt-dlp", "--ignore-config", "--no-playlist", "--continue",
                 "--sponsorblock-remove", "all", "--embed-metadata", "-P", str(directory),
             ]
             if filename:
-                template_name = Path(safe_filename(filename)).stem or "download"
-                args.extend(["-o", str(directory / f"{template_name}.%(ext)s")])
+                template_name = media_stem(safe_filename(filename)) or "download"
+                template = str(directory / template_name).replace("%", "%%")
+                args.extend(["-o", f"{template}.%(ext)s"])
+            args.extend([
+                "--print-to-file", "after_move:filepath",
+                str(Path(marker_directory.name) / "result").replace("%", "%%"),
+            ])
             if referer:
                 args.extend(["--referer", _safe_engine_header(referer)])
             if user_agent:
@@ -258,9 +292,14 @@ class EngineRunner:
             if proxy:
                 args[1:1] = ["--http-proxy", proxy]
         elif engine == "wget":
-            args = ["wget", "--continue", "--directory-prefix", str(directory), url]
-            if filename:
-                args[1:1] = ["--output-document", str(directory / safe_filename(filename))]
+            # Resume only our own partial file, never an unrelated finished file.
+            wget_target = directory / safe_filename(filename or filename_from_url(url))
+            wget_partial = wget_target.with_name(wget_target.name + ".wget.part")
+            args = ["wget", "--continue", "--output-document", str(wget_partial), url]
+            if referer:
+                args[1:1] = ["--referer", _safe_engine_header(referer)]
+            if user_agent:
+                args[1:1] = ["--user-agent", _safe_engine_header(user_agent)]
             if proxy:
                 if urlsplit(proxy).scheme.lower().startswith("socks"):
                     raise EngineError(
@@ -271,7 +310,7 @@ class EngineRunner:
                 args[1:1] = ["--limit-rate", str(speed_limit)]
         elif engine == "ffmpeg":
             output_format = "mkv" if format_profile == "Best Video MKV" else "mp4"
-            filename_stem = Path(safe_filename(filename or filename_from_url(url))).stem
+            filename_stem = media_stem(safe_filename(filename or filename_from_url(url)))
             output_path = directory / f"{filename_stem}.{output_format}"
             args = ["ffmpeg", "-y"]
             headers = []
@@ -325,13 +364,28 @@ class EngineRunner:
             await process.wait()
         except DownloadPaused:
             raise
-        except Exception:
+        except BaseException:
             if process.returncode is None:
                 await self._interrupt_process(process)
             raise
         if process.returncode:
             detail = output.decode("utf-8", "replace")[-2000:]
             raise EngineError(f"{engine} exited with status {process.returncode}: {detail}")
+        if wget_partial is not None and wget_partial.is_file():
+            target = wget_partial.with_name(wget_partial.name.removesuffix(".wget.part"))
+            if target.exists():
+                target = ChunkedHTTPDownloader._next_available(target)
+            wget_partial.replace(target)
+            return target
+        if marker_directory is not None:
+            with marker_directory:
+                marker = Path(marker_directory.name) / "result"
+                reported = (
+                    marker.read_text(encoding="utf-8", errors="replace").splitlines()
+                    if marker.is_file() else []
+                )
+            if reported and Path(reported[-1]).is_file():
+                return Path(reported[-1])
         sidecar_suffixes = {".part", ".temp"}
         if engine in {"yt-dlp", "spotdl"}:
             sidecar_suffixes.update(
@@ -349,6 +403,8 @@ class EngineRunner:
         ]
         if changed_files:
             return max(changed_files, key=lambda path: (path.stat().st_size, path.stat().st_mtime_ns))
+        if engine == "yt-dlp" and format_profile != "Subtitles":
+            raise EngineError("yt-dlp finished without producing a file")
         return directory
 
     @staticmethod
@@ -395,10 +451,17 @@ class EngineRunner:
         filename: str | None,
         proxy: str | None,
         speed_limit: int,
+        referer: str = "",
+        user_agent: str = "",
         control: DownloadControl | None,
         progress: ProgressCallback | None,
         chunk_progress: ChunkCallback | None,
     ) -> Path:
+        target = directory / safe_filename(filename or filename_from_url(url))
+        # aria2 treats an existing file as partial data. Without its control file
+        # the data is not ours, and continuing would corrupt it.
+        if target.exists() and not aria2_control_file(target).exists():
+            target = ChunkedHTTPDownloader._next_available(target)
         port = _unused_loopback_port()
         secret = secrets.token_urlsafe(24)
         args = [
@@ -422,8 +485,11 @@ class EngineRunner:
                 "allow-overwrite": "false",
                 "auto-file-renaming": "true",
             }
-            if filename:
-                options["out"] = safe_filename(filename)
+            options["out"] = target.name
+            if referer:
+                options["referer"] = _safe_engine_header(referer)
+            if user_agent:
+                options["user-agent"] = _safe_engine_header(user_agent)
             if proxy:
                 parsed_proxy = urlsplit(proxy)
                 if parsed_proxy.scheme.lower() == "socks5h":
@@ -443,7 +509,7 @@ class EngineRunner:
                 state = await self._aria2_call(
                     endpoint, token, "aria2.tellStatus",
                     [gid, ["status", "totalLength", "completedLength", "downloadSpeed",
-                           "connections", "numPieces", "bitfield", "errorMessage"]],
+                           "connections", "numPieces", "bitfield", "errorMessage", "files"]],
                 )
                 total = int(state.get("totalLength", 0))
                 completed = int(state.get("completedLength", 0))
@@ -458,7 +524,10 @@ class EngineRunner:
                     raise EngineError(state.get("errorMessage") or f"aria2 status: {state.get('status')}")
                 await asyncio.sleep(0.35)
             await self._stop_aria2(process, endpoint, token)
-            return directory
+            for entry in state.get("files") or []:
+                if entry.get("path") and Path(entry["path"]).is_file():
+                    return Path(entry["path"])
+            raise EngineError("aria2c finished without producing a file")
         except DownloadPaused:
             raise
         except Exception:
@@ -522,6 +591,10 @@ class EngineRunner:
                 await process.wait()
 
 
+def aria2_control_file(target: Path) -> Path:
+    return target.with_name(target.name + ".aria2")
+
+
 def _unused_loopback_port() -> int:
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as server:
         server.bind(("127.0.0.1", 0))
@@ -550,6 +623,12 @@ def _report_aria2_chunks(state: dict, callback: ChunkCallback) -> None:
             status, received = "connecting", 0
         callback(index, status, received, total * (index + 1) // count if total else 0,
                  speed / max(connections, 1), status == "completed")
+
+
+def _block_size(speed_limit: int, connections: int) -> int:
+    if speed_limit <= 0:
+        return 256 * 1024
+    return max(4096, min(256 * 1024, speed_limit // (connections * 2)))
 
 
 class ChunkedHTTPDownloader:
@@ -635,11 +714,22 @@ class ChunkedHTTPDownloader:
         control: DownloadControl | None,
     ) -> Path:
         count = min(self.segments, 32, total)
+        # Part files are only reusable with identical segment boundaries.
+        layout = json.dumps({"total": total, "count": count, "etag": etag})
+        layout_file = part_dir / "layout.json"
+        if part_dir.exists() and (
+            not layout_file.is_file()
+            or layout_file.read_text(encoding="utf-8") != layout
+        ):
+            shutil.rmtree(part_dir)
         part_dir.mkdir(parents=True, exist_ok=True)
+        layout_file.write_text(layout, encoding="utf-8")
         lock = threading.Lock()
         received = [sum(min((part_dir / f"{index}.part").stat().st_size,
                             total * (index + 1) // count - total * index // count)
                         for index in range(count) if (part_dir / f"{index}.part").exists())]
+        resumed_bytes = received[0]
+        block_size = _block_size(speed_limit, count)
         started = time.monotonic()
         stopped = threading.Event()
         chunk_states = [
@@ -691,7 +781,7 @@ class ChunkedHTTPDownloader:
                                 control.check()
                             if stopped.is_set():
                                 raise EngineError("Segment transfer stopped after another segment failed")
-                            block = response.read(256 * 1024)
+                            block = response.read(block_size)
                             if not block:
                                 break
                             stream.write(block)
@@ -699,11 +789,12 @@ class ChunkedHTTPDownloader:
                                 received[0] += len(block)
                                 current_received = received[0]
                             byte_count = part.stat().st_size
-                            speed = current_received / max(time.monotonic() - started, 0.001)
+                            session_bytes = current_received - resumed_bytes
+                            speed = session_bytes / max(time.monotonic() - started, 0.001)
                             report(index, "downloading", byte_count, end - start + 1, speed)
                             if progress:
                                 progress(current_received, total, speed)
-                            self._throttle(started, speed_limit, current_received)
+                            self._throttle(started, speed_limit, session_bytes, control)
                 expected_size = end - start + 1
                 if part.stat().st_size != expected_size:
                     raise EngineError(f"Segment {index + 1} ended before all bytes arrived")
@@ -783,16 +874,18 @@ class ChunkedHTTPDownloader:
                  "speed": 0.0, "verified": False}
             ], existing)
             received = existing
+            block_size = _block_size(speed_limit, 1)
             with part.open(mode) as output:
                 while True:
                     if control:
                         control.check()
-                    block = response.read(256 * 1024)
+                    block = response.read(block_size)
                     if not block:
                         break
                     output.write(block)
                     received += len(block)
-                    speed = received / max(time.monotonic() - started, 0.001)
+                    session_bytes = received - existing
+                    speed = session_bytes / max(time.monotonic() - started, 0.001)
                     if progress:
                         progress(received, total, speed)
                     if chunk_progress:
@@ -801,7 +894,7 @@ class ChunkedHTTPDownloader:
                         {"status": "downloading", "received": received, "total": total,
                          "speed": speed, "verified": False}
                     ], received)
-                    self._throttle(started, speed_limit, received)
+                    self._throttle(started, speed_limit, session_bytes, control)
         if total and part.stat().st_size != total:
             raise EngineError("Downloaded file size does not match the server's content length")
         part.replace(target)
@@ -830,11 +923,16 @@ class ChunkedHTTPDownloader:
             })
 
     @staticmethod
-    def _throttle(started: float, limit: int, received: int) -> None:
-        if limit > 0:
+    def _throttle(
+        started: float, limit: int, received: int, control: DownloadControl | None = None
+    ) -> None:
+        while limit > 0:
             delay = received / limit - (time.monotonic() - started)
-            if delay > 0:
-                time.sleep(min(delay, 1.0))
+            if delay <= 0:
+                return
+            if control:
+                control.check()
+            time.sleep(min(delay, 0.25))
 
     @staticmethod
     def _next_available(path: Path) -> Path:

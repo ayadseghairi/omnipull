@@ -252,8 +252,15 @@ def main(argv: list[str] | None = None) -> int:
             return 0
         if args.command in {"run", "run-once"}:
             results = asyncio.run(manager.run_queue() if args.command == "run" else _run_one(manager))
-            print(i18n.t("cli.completed", count=len(results)))
-            return 0
+            failed = [item for item in results if item["status"] == "failed"]
+            for item in failed:
+                print(
+                    i18n.t("cli.command_error", error=f"{item['title']}: {item['error']}"),
+                    file=sys.stderr,
+                )
+            completed = sum(item["status"] == "completed" for item in results)
+            print(i18n.t("cli.completed", count=completed))
+            return 1 if failed else 0
         if args.command in {"pause", "resume", "remove"}:
             if args.command == "remove":
                 manager.remove(args.id)

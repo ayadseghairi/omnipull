@@ -13,6 +13,7 @@ const MANIFEST_CONTENT_TYPES = new Set([
 ]);
 const MAX_MEDIA = 30;
 const NATIVE_HOST = "com.ayadseghairi.omnipull";
+const HANDED_OFF_STATUSES = new Set(["confirmation_opened", "launched"]);
 const EXTRACTOR_DOMAINS = [
   "youtube.com", "youtu.be", "music.youtube.com", "tiktok.com", "instagram.com",
   "x.com", "twitter.com", "facebook.com", "vimeo.com", "twitch.tv", "soundcloud.com",
@@ -144,7 +145,7 @@ function requestNative(message) {
 async function requestDesktop(message) {
   try {
     const controller = new AbortController();
-    const timeout = setTimeout(() => controller.abort(), 600);
+    const timeout = setTimeout(() => controller.abort(), 5000);
     try {
       const response = await fetch("http://127.0.0.1:49152/api/confirm", {
         method: "POST",
@@ -299,7 +300,8 @@ api.downloads.onCreated.addListener(async (item) => {
       size_bytes: Number.isSafeInteger(item.fileSize) && item.fileSize > 0 ? item.fileSize : 0,
       resumable: false
     });
-    if (decision.status === "confirmation_accepted") {
+    // OmniPull now owns the request; resuming here would download the file twice.
+    if (decision?.ok && HANDED_OFF_STATUSES.has(decision.status)) {
       await api.downloads.cancel(item.id);
       return;
     }

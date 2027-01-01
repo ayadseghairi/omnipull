@@ -27,11 +27,17 @@ def is_hls_manifest_url(url: str) -> bool:
     return False
 
 
+def _host_matches(host: str, *domains: str) -> bool:
+    return any(host == domain or host.endswith(f".{domain}") for domain in domains)
+
+
 @dataclass(frozen=True)
 class Route:
     engine: str
     reason: str
-    fallbacks: tuple[str, ...] = ("aria2c", "wget", "builtin")
+    # Media pages must never fall back to raw downloaders: those would save the
+    # HTML page itself and report a successful download.
+    fallbacks: tuple[str, ...] = ()
 
 
 class URLRouter:
@@ -51,17 +57,15 @@ class URLRouter:
         parsed = urlsplit(url)
         host = (parsed.hostname or "").lower()
         path = parsed.path.lower()
-        if host in {"open.spotify.com", "spotify.com"} or host.endswith(".spotify.com"):
+        if _host_matches(host, "spotify.com"):
             return Route("spotdl", "Spotify URL")
-        if any(host.endswith(domain) for domain in ("instagram.com", "flickr.com", "pixiv.net", "reddit.com")):
-            return Route("gallery-dl", "Gallery or social media page")
-        if any(
-            host.endswith(domain)
-            for domain in (
-                "youtube.com", "youtu.be", "vimeo.com", "twitch.tv",
-                "tiktok.com", "x.com", "twitter.com", "facebook.com",
-                "soundcloud.com",
-            )
+        if _host_matches(host, "instagram.com", "flickr.com", "pixiv.net", "reddit.com"):
+            return Route("gallery-dl", "Gallery or social media page", ("yt-dlp",))
+        if _host_matches(
+            host,
+            "youtube.com", "youtu.be", "vimeo.com", "twitch.tv",
+            "tiktok.com", "x.com", "twitter.com", "facebook.com",
+            "soundcloud.com",
         ):
             return Route("yt-dlp", "Supported media page")
         return Route("aria2c", "Direct URL", ("wget", "builtin"))
