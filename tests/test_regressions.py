@@ -655,3 +655,34 @@ def test_torrent_pieces_map_to_cells():
     )
     assert [cells[index][0] for index in range(16)] == ["completed"] * 8 + ["pending"] * 8
     assert sum(size for _status, _received, size in cells.values()) == 1600
+
+
+def test_removing_media_discards_every_stream_part(local_urls, manager, tmp_path):
+    identifier = manager.enqueue("https://youtu.be/example", filename="clip.mkv")
+    folder = tmp_path / "downloads" / "Video"
+
+    async def interrupted(_engine, _url, _directory, *, workdir, **_options):
+        workdir.mkdir(parents=True)
+        (workdir / "clip.f401.mp4.part-Frag2.part").write_bytes(b"partial")
+        raise engines_module.DownloadPaused("paused")
+
+    manager.engines.available = lambda _engine: True
+    manager.engines.download = interrupted
+    asyncio.run(manager.run_queue())
+    work = manager._work_directory(item(manager, identifier))
+    assert any(work.iterdir()), "a pause must keep the data for resuming"
+    for name in ("clip.f401.mp4.part", "clip.mp4.ytdl", "clip.f251.webm"):
+        (folder / name).write_bytes(b"left by an older version")
+    unrelated = ["clip.txt", "clip 2.mkv", "other.f401.mp4.part"]
+    for name in unrelated:
+        (folder / name).write_bytes(b"keep")
+    manager.remove(identifier)
+    assert sorted(path.name for path in folder.iterdir()) == sorted(unrelated)
+
+
+def test_removing_a_finished_item_keeps_its_file(site, manager):
+    identifier = manager.enqueue(f"{site.url}/file.bin", engine="builtin")
+    asyncio.run(manager.run_queue())
+    finished = item(manager, identifier)
+    manager.remove(identifier)
+    assert (Path(finished["destination"]) / finished["filename"]).read_bytes() == CONTENT

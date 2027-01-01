@@ -253,3 +253,32 @@ def test_selection_follows_the_item_when_rows_move(window):
     window.manager.enqueue("https://example.org/first.zip", priority=9)
     window.refresh()
     assert window._selected_id() == watched
+
+
+def test_deleting_a_running_download_removes_its_data(window, monkeypatch):
+    import asyncio
+
+    manager = window.manager
+    identifier = manager.enqueue("https://youtu.be/example", filename="clip.mkv")
+    manager.request_start(identifier)
+    folder = window.config.download_directory
+
+    async def download(_engine, _url, _directory, *, workdir, progress, control, **_options):
+        workdir.mkdir(parents=True)
+        (workdir / "clip.f401.mp4.part").write_bytes(b"partial")
+        while not control.paused:
+            progress(10, 100, 1.0)
+            await asyncio.sleep(0.05)
+        raise app_engines.DownloadPaused("paused")
+
+    from omnipull.core import engines as app_engines
+
+    monkeypatch.setattr(manager.engines, "available", lambda _engine: True)
+    monkeypatch.setattr(manager.engines, "download", download)
+    window.start_queue()
+    process(0.4)
+    window._select_id(identifier)
+    window.delete_selected()
+    process(0.8)
+    assert manager.list() == []
+    assert [name for _root, _dirs, names in os.walk(os.path.join(folder, "Video")) for name in names] == []

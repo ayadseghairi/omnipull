@@ -6,6 +6,7 @@ import asyncio
 import hashlib
 import json
 import os
+import re
 import shutil
 import sqlite3
 import threading
@@ -429,8 +430,22 @@ class QueueManager:
             self._controls.pop(identifier, None)
         with self._headers_lock:
             self._request_headers.pop(identifier, None)
-        if row and row["status"] != "completed" and row["filename_reserved"] and row["filename"]:
-            _remove_partial_files(Path(row["destination"]) / row["filename"])
+        if row:
+            self._discard_partial_data(dict(row))
+
+    @staticmethod
+    def _work_directory(task: dict[str, Any]) -> Path:
+        return Path(task["destination"]) / f".omnipull-{task['id']}"
+
+    def _discard_partial_data(self, task: dict[str, Any]) -> None:
+        """Delete everything an unfinished item left on disk."""
+        shutil.rmtree(self._work_directory(task), ignore_errors=True)
+        if task["status"] == "completed" or not task["filename_reserved"] or not task["filename"]:
+            return
+        target = Path(task["destination"]) / task["filename"]
+        _remove_partial_files(target)
+        if task["engine"] == "yt-dlp":
+            _remove_media_leftovers(target)
 
     def _persist_transfer_state(self, identifier: str, state: dict) -> None:
         with self._connect() as db:
@@ -670,6 +685,7 @@ class QueueManager:
                             connections=self.config.max_segments,
                             mirrors=mirrors,
                             sponsorblock=self.config.sponsorblock,
+                            workdir=self._work_directory(task),
                             control=control,
                             progress=report_progress,
                             chunk_progress=update_cell,
@@ -698,6 +714,7 @@ class QueueManager:
                     failures.append(f"{candidate}: {message}")
             if result is None:
                 raise EngineError("; ".join(failures))
+            shutil.rmtree(self._work_directory(task), ignore_errors=True)
             if candidate != "builtin" and task.get("filename"):
                 _remove_partial_files(directory / task["filename"])
             filename = result.name if result.exists() and result != directory else task.get("filename")
@@ -841,6 +858,19 @@ def _remove_partial_files(target: Path) -> None:
     for suffix in (".part", ".part.json", ".wget.part"):
         target.with_name(target.name + suffix).unlink(missing_ok=True)
     shutil.rmtree(target.with_name(target.name + ".parts"), ignore_errors=True)
+
+
+def _remove_media_leftovers(target: Path) -> None:
+    """Delete stream fragments that versions before 1.1 wrote next to the target."""
+    prefix = media_stem(target.name) + "."
+    leftover = re.compile(
+        r"(?:f[\w-]+\.)?\w+\.(?:part(?:-Frag\d+(?:\.part)?)?|ytdl)|f\d[\w-]*\.\w{2,4}"
+    )
+    if not target.parent.is_dir():
+        return
+    for path in target.parent.iterdir():
+        if path.name.startswith(prefix) and leftover.fullmatch(path.name[len(prefix):]):
+            path.unlink(missing_ok=True)
 
 
 def _replace_abandoned_aria2_file(wanted: Path, result: Path) -> Path:
