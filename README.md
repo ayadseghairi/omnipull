@@ -2,9 +2,9 @@
   <img src="assets/icon.svg" width="128" height="128" alt="OmniPull Logo">
 </p>
 
-# OmniPull (التحميل الأقصى) — v1.0.0
+# OmniPull (التحميل الأقصى) — v1.1.0
 
-[![Version](https://img.shields.io/badge/version-1.0.0-7357e8.svg)](https://github.com/ayadseghairi)
+[![Version](https://img.shields.io/badge/version-1.1.0-7357e8.svg)](https://github.com/ayadseghairi)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 [![Python](https://img.shields.io/badge/Python-3.10%2B-3776ab.svg)](https://www.python.org/)
 [![Platforms](https://img.shields.io/badge/platforms-Linux%20%7C%20Windows%20%7C%20macOS-lightgrey.svg)](#installation)
