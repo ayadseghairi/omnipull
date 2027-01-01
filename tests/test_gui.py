@@ -282,3 +282,18 @@ def test_deleting_a_running_download_removes_its_data(window, monkeypatch):
     process(0.8)
     assert manager.list() == []
     assert [name for _root, _dirs, names in os.walk(os.path.join(folder, "Video")) for name in names] == []
+
+
+def test_extension_menu_links_to_the_published_firefox_addon(window, monkeypatch):
+    opened = []
+    monkeypatch.setattr(
+        app_module.QDesktopServices, "openUrl", lambda url: opened.append(url.toString()) or True
+    )
+
+    class FirstChoiceMenu(QMenu):
+        def exec(self, *_args):
+            self.actions()[0].trigger()
+
+    monkeypatch.setattr(app_module, "QMenu", FirstChoiceMenu)
+    window.empty_state.extension.click()
+    assert opened == ["https://addons.mozilla.org/firefox/addon/omnipull-download-companion/"]

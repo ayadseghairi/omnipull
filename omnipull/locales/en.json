@@ -115,8 +115,10 @@
     "instruction": "Paste a link, drag it here, or send it from your browser.",
     "paste_url": "Paste URL",
     "browser_extension": "Browser extension",
-    "extension_tooltip": "Open the extensions folder to load the Chromium or Firefox extension",
-    "drag_drop": "Drag & drop links here"
+    "extension_tooltip": "Install the Firefox add-on from Mozilla or open the Chromium extension folder",
+    "drag_drop": "Drag & drop links here",
+    "extension_firefox": "Firefox — install from Mozilla Add-ons",
+    "extension_chromium": "Chrome / Brave / Edge — open the extension folder"
   },
   "states": {
     "queued": "Queued",
@@ -296,7 +298,8 @@
     "max_concurrent": "Simultaneous downloads",
     "speed_limit": "Speed limit (KiB/s)",
     "speed_unlimited": "Unlimited",
-    "sponsorblock": "Cut sponsor segments from YouTube videos (SponsorBlock)"
+    "sponsorblock": "Cut sponsor segments from YouTube videos (SponsorBlock)",
+    "install_extension": "Install browser extension"
   },
   "context_menu": {
     "open_file": "Open File",

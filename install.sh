@@ -139,4 +139,5 @@ if (( ALL_ENGINES )); then
 else
   echo "yt-dlp was installed in the OmniPull environment. Use --all-engines for spotDL, gallery-dl, and Streamlink."
 fi
-echo "Load extensions/chromium or extensions/firefox as an unpacked extension."
+echo "Firefox extension: https://addons.mozilla.org/firefox/addon/omnipull-download-companion/"
+echo "Chromium, Brave, Edge: load extensions/chromium as an unpacked extension."

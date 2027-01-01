@@ -115,8 +115,10 @@
     "instruction": "الصق رابطاً أو اسحبه إلى هنا أو أرسله من المتصفح.",
     "paste_url": "لصق رابط",
     "browser_extension": "إضافة المتصفح",
-    "extension_tooltip": "افتح مجلد الإضافات لتحميل إضافة Chromium أو Firefox",
-    "drag_drop": "اسحب الروابط وأفلتها هنا"
+    "extension_tooltip": "تثبيت إضافة Firefox من متجر Mozilla أو فتح مجلد إضافة Chromium",
+    "drag_drop": "اسحب الروابط وأفلتها هنا",
+    "extension_firefox": "Firefox — التثبيت من متجر Mozilla",
+    "extension_chromium": "Chrome / Brave / Edge — فتح مجلد الإضافة"
   },
   "states": {
     "queued": "في الانتظار",
@@ -296,7 +298,8 @@
     "max_concurrent": "التنزيلات المتزامنة",
     "speed_limit": "حد السرعة (KiB/s)",
     "speed_unlimited": "بلا حد",
-    "sponsorblock": "حذف مقاطع الرعاية من فيديوهات YouTube (SponsorBlock)"
+    "sponsorblock": "حذف مقاطع الرعاية من فيديوهات YouTube (SponsorBlock)",
+    "install_extension": "تثبيت إضافة المتصفح"
   },
   "context_menu": {
     "open_file": "فتح الملف",
