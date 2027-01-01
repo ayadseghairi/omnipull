@@ -223,6 +223,13 @@ class WebPageResponse(EngineError):
     """The URL is a web page; only a page-aware engine can help."""
 
 
+def _move_finished(path: Path, directory: Path) -> Path:
+    """Move a finished file or folder out of the work directory without overwriting."""
+    target = ChunkedHTTPDownloader._next_available(directory / path.name, include_original=True)
+    path.replace(target)
+    return target
+
+
 class YtDlpProgress:
     """Turn yt-dlp's machine-readable progress into one total for all its streams."""
 
@@ -296,6 +303,7 @@ class EngineRunner:
         connections: int = 16,
         mirrors: list[str] | None = None,
         sponsorblock: bool = False,
+        workdir: Path | None = None,
         control: DownloadControl | None = None,
         progress: ProgressCallback | None = None,
         chunk_progress: ChunkCallback | None = None,
@@ -303,6 +311,9 @@ class EngineRunner:
         check_url(url, proxy)
         request_headers = validate_request_headers(headers)
         directory.mkdir(parents=True, exist_ok=True)
+        # Unfinished data stays here, so the queue can resume or discard it as a whole.
+        workdir = workdir or directory / ".omnipull-work"
+        unfinished: Path | None = None
         manifest = is_manifest or is_hls_manifest_url(url)
         if manifest and engine not in {"yt-dlp", "ffmpeg"}:
             engine = "yt-dlp"
@@ -310,7 +321,7 @@ class EngineRunner:
             return await self._download_aria2(
                 url, directory, filename=filename, proxy=proxy, speed_limit=speed_limit,
                 referer=referer, user_agent=user_agent, connections=connections,
-                mirrors=mirrors, control=control, progress=progress, chunk_progress=chunk_progress,
+                mirrors=mirrors, workdir=workdir, control=control, progress=progress, chunk_progress=chunk_progress,
             )
         marker_directory: tempfile.TemporaryDirectory | None = None
         wget_partial: Path | None = None
@@ -319,14 +330,15 @@ class EngineRunner:
             args = [
                 *yt_dlp_command(), "--no-playlist", "--continue", "--newline",
                 "--progress-template", YtDlpProgress.TEMPLATE,
-                "--embed-metadata", "-P", str(directory),
+                "--embed-metadata", "-P", str(directory), "-P", f"temp:{workdir}",
                 "-N", "8" if manifest else str(max(1, min(4, connections))),
             ]
             if sponsorblock:
                 args.extend(["--sponsorblock-remove", "sponsor"])
             if filename:
                 template_name = media_stem(safe_filename(filename)) or "download"
-                template = str(directory / template_name).replace("%", "%%")
+                # An absolute template would disable the temporary directory.
+                template = template_name.replace("%", "%%")
                 args.extend(["-o", f"{template}.%(ext)s"])
             args.extend([
                 "--print-to-file", "after_move:filepath",
@@ -367,11 +379,15 @@ class EngineRunner:
             if proxy:
                 args.extend(["--proxy", proxy])
         elif engine == "gallery-dl":
-            args = ["gallery-dl", "--directory", str(directory), url]
+            args = [
+                "gallery-dl", "--directory", str(directory),
+                "-o", f"part-directory={json.dumps(str(workdir))}", url,
+            ]
             if proxy:
                 args.extend(["--proxy", proxy])
         elif engine == "streamlink":
-            args = ["streamlink", "--force", "-o", str(directory / safe_filename(filename or filename_from_url(url))), url, "best"]
+            unfinished = workdir / safe_filename(filename or filename_from_url(url))
+            args = ["streamlink", "--force", "-o", str(unfinished), url, "best"]
             if proxy:
                 args[1:1] = ["--http-proxy", proxy]
         elif engine == "wget":
@@ -394,7 +410,7 @@ class EngineRunner:
         elif engine == "ffmpeg":
             output_format = "mkv" if format_profile == "Best Video MKV" else "mp4"
             filename_stem = media_stem(safe_filename(filename or filename_from_url(url)))
-            output_path = directory / f"{filename_stem}.{output_format}"
+            unfinished = workdir / f"{filename_stem}.{output_format}"
             args = ["ffmpeg", "-y"]
             headers = []
             if referer:
@@ -411,7 +427,7 @@ class EngineRunner:
                 args.extend(["-http_proxy", proxy])
             args.extend([
                 "-i", url, "-map", "0:v?", "-map", "0:a?", "-c", "copy",
-                "-movflags", "+faststart", str(output_path),
+                "-movflags", "+faststart", str(unfinished),
             ])
         else:
             raise EngineError(f"Unknown external engine: {engine}")
@@ -425,6 +441,7 @@ class EngineRunner:
         if not executable:
             raise EngineError(f"{engine} executable is not installed")
         args[0] = executable
+        workdir.mkdir(exist_ok=True)
         process = await asyncio.create_subprocess_exec(
             *args, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT
         )
@@ -458,6 +475,10 @@ class EngineRunner:
         if process.returncode:
             detail = output.decode("utf-8", "replace")[-2000:]
             raise EngineError(f"{engine} exited with status {process.returncode}: {detail}")
+        if unfinished is not None:
+            if not unfinished.is_file():
+                raise EngineError(f"{engine} finished without producing a file")
+            return _move_finished(unfinished, directory)
         if wget_partial is not None and wget_partial.is_file():
             target = wget_partial.with_name(wget_partial.name.removesuffix(".wget.part"))
             if target.exists():
@@ -495,6 +516,7 @@ class EngineRunner:
             path
             for path in directory.rglob("*")
             if path.is_file()
+            and workdir not in path.parents
             and path.suffix.lower() not in sidecar_suffixes
             and previous_files.get(path) != path.stat().st_mtime_ns
         ]
@@ -533,6 +555,7 @@ class EngineRunner:
         user_agent: str = "",
         connections: int = 16,
         mirrors: list[str] | None = None,
+        workdir: Path,
         control: DownloadControl | None,
         progress: ProgressCallback | None,
         chunk_progress: ChunkCallback | None,
@@ -542,6 +565,12 @@ class EngineRunner:
         # the data is not ours, and continuing would corrupt it.
         if target.exists() and not aria2_control_file(target).exists():
             target = ChunkedHTTPDownloader._next_available(target)
+        # Torrents and Metalinks choose their own file names.
+        container = is_magnet(url) or urlsplit(url).path.lower().endswith(
+            (".torrent", ".metalink", ".meta4")
+        )
+        if container:
+            workdir.mkdir(exist_ok=True)
         port = _unused_loopback_port()
         secret = secrets.token_urlsafe(24)
         args = [
@@ -557,7 +586,7 @@ class EngineRunner:
         try:
             await self._wait_aria2(endpoint, token, process)
             options = {
-                "dir": str(directory),
+                "dir": str(workdir if container else directory),
                 "continue": "true",
                 "max-connection-per-server": str(max(1, min(16, connections))),
                 "split": str(max(1, connections)),
@@ -569,7 +598,7 @@ class EngineRunner:
                 "allow-overwrite": "false",
                 "auto-file-renaming": "true",
             }
-            if not is_magnet(url):
+            if not container:
                 options["out"] = target.name
             if referer:
                 options["referer"] = _safe_engine_header(referer)
@@ -617,11 +646,20 @@ class EngineRunner:
                 Path(entry["path"]) for entry in state.get("files") or []
                 if entry.get("path") and Path(entry["path"]).is_file()
             ]
-            if len(files) == 1:
+            if files and not container:
                 return files[0]
             if files:
-                root = Path(os.path.commonpath(files))
-                return root if root.is_dir() else root.parent
+                # The first path component inside the work directory is the content.
+                names = {path.relative_to(workdir).parts[0] for path in files}
+                if len(names) == 1:
+                    return _move_finished(workdir / names.pop(), directory)
+                folder = ChunkedHTTPDownloader._next_available(
+                    directory / (Path(target.name).stem or "download"), include_original=True
+                )
+                folder.mkdir()
+                for name in names:
+                    (workdir / name).replace(folder / name)
+                return folder
             raise EngineError("aria2c finished without producing a file")
         except DownloadPaused:
             raise
@@ -987,7 +1025,9 @@ class ChunkedHTTPDownloader:
             })
 
     @staticmethod
-    def _next_available(path: Path) -> Path:
+    def _next_available(path: Path, *, include_original: bool = False) -> Path:
+        if include_original and not path.exists():
+            return path
         for index in range(1, 10000):
             candidate = path.with_name(f"{path.stem} ({index}){path.suffix}")
             if not candidate.exists():
