@@ -37,6 +37,7 @@ for path in \
   "$BROWSER_CONFIG_DIR/google-chrome/NativeMessagingHosts/com.ayadseghairi.omnipull.json" \
   "$BROWSER_CONFIG_DIR/chromium/NativeMessagingHosts/com.ayadseghairi.omnipull.json" \
   "$BROWSER_CONFIG_DIR/BraveSoftware/Brave-Browser/NativeMessagingHosts/com.ayadseghairi.omnipull.json" \
+  "$BROWSER_CONFIG_DIR/BraveSoftware/Brave-Origin/NativeMessagingHosts/com.ayadseghairi.omnipull.json" \
   "$BROWSER_CONFIG_DIR/microsoft-edge/NativeMessagingHosts/com.ayadseghairi.omnipull.json" \
   "$HOME/.mozilla/native-messaging-hosts/com.ayadseghairi.omnipull.json"; do
   rm -f "$path"

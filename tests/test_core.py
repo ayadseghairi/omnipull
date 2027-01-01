@@ -250,7 +250,8 @@ def test_native_host_registration_writes_browser_manifests(tmp_path, monkeypatch
     monkeypatch.setattr(native_host.sys, "executable", str(tmp_path / "python"))
 
     paths = register_browser_hosts(CHROME_EXTENSION_ID)
-    assert len(paths) == 5
+    assert len(paths) == 6
+    assert any("Brave-Origin" in path.parts for path in paths)
     chromium = json.loads(paths[0].read_text(encoding="utf-8"))
     firefox = json.loads(paths[-1].read_text(encoding="utf-8"))
     assert chromium["path"] == str(executable.resolve())
