@@ -5,6 +5,8 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import os
+import shutil
 import sqlite3
 import threading
 import time
@@ -56,6 +58,8 @@ class QueueManager:
         "scheduled_at": "REAL",
         "headers_required": "INTEGER NOT NULL DEFAULT 0",
         "filename_reserved": "INTEGER NOT NULL DEFAULT 0",
+        "start_requested": "INTEGER NOT NULL DEFAULT 0",
+        "owner_pid": "INTEGER NOT NULL DEFAULT 0",
     }
 
     def __init__(self, database: str | Path, config: AppConfig | None = None) -> None:
@@ -106,7 +110,7 @@ class QueueManager:
                     updated_at REAL NOT NULL
                 )"""
             )
-            db.execute("PRAGMA user_version = 6")
+            db.execute("PRAGMA user_version = 7")
 
     @staticmethod
     def _url_hash(url: str) -> str:
@@ -221,12 +225,55 @@ class QueueManager:
                 self._request_headers[identifier] = safe_headers
         return identifier
 
-    def import_urls(self, urls: list[str], **options: Any) -> list[str]:
+    def import_urls(
+        self, urls: list[str], *, rejected: list[tuple[str, str]] | None = None, **options: Any
+    ) -> list[str]:
+        """Queue every valid URL; invalid lines are collected instead of aborting."""
         identifiers = []
-        for url in urls:
-            if url.strip():
-                identifiers.append(self.enqueue(url.strip(), **options))
+        for line in urls:
+            url = line.strip()
+            if not url or url.startswith("#"):
+                continue
+            try:
+                identifiers.append(self.enqueue(url, **options))
+            except ValueError as exc:
+                if rejected is None:
+                    raise
+                rejected.append((url, str(exc)))
         return identifiers
+
+    def request_start(self, identifier: str | None = None) -> None:
+        """Mark one item, or every waiting item, to be started by the desktop app."""
+        with self._connect() as db:
+            if identifier is None:
+                db.execute(
+                    """UPDATE downloads SET start_requested=1
+                       WHERE status='queued' AND scheduled_at IS NULL"""
+                )
+            else:
+                db.execute(
+                    """UPDATE downloads SET start_requested=1,scheduled_at=NULL
+                       WHERE status='queued' AND id=?""",
+                    (identifier,),
+                )
+
+    def has_requested(self) -> bool:
+        with self._connect() as db:
+            return db.execute(
+                "SELECT 1 FROM downloads WHERE status='queued' AND start_requested=1 LIMIT 1"
+            ).fetchone() is not None
+
+    def redownload(self, identifier: str) -> None:
+        """Queue a completed item again, for example when its file was moved."""
+        with self._connect() as db:
+            cursor = db.execute(
+                """UPDATE downloads SET status='queued',filename_reserved=0,bytes_received=0,
+                   speed_bytes=0,error=NULL,etag=NULL,chunk_map='[]',updated_at=?
+                   WHERE id=? AND status='completed'""",
+                (time.time(), identifier),
+            )
+            if not cursor.rowcount:
+                raise KeyError(f"No completed download with id {identifier}")
 
     def list(self, status: str | None = None) -> list[dict[str, Any]]:
         with self._connect() as db:
@@ -239,13 +286,21 @@ class QueueManager:
         return [dict(row) for row in rows]
 
     def recover_interrupted(self) -> int:
+        """Requeue items whose process is gone, leaving other live processes alone."""
         with self._connect() as db:
-            cursor = db.execute(
-                """UPDATE downloads SET status='queued',speed_bytes=0,updated_at=?
-                   WHERE status='downloading'""",
-                (time.time(),),
+            stale = [
+                (time.time(), row["id"])
+                for row in db.execute(
+                    "SELECT id,owner_pid FROM downloads WHERE status='downloading'"
+                )
+                if not _other_process_alive(row["owner_pid"])
+            ]
+            db.executemany(
+                """UPDATE downloads SET status='queued',speed_bytes=0,start_requested=0,
+                   updated_at=? WHERE id=?""",
+                stale,
             )
-            return cursor.rowcount
+            return len(stale)
 
     def _control(self, identifier: str) -> DownloadControl:
         with self._control_lock:
@@ -263,7 +318,8 @@ class QueueManager:
             allowed = "'queued','paused'"
         with self._connect() as db:
             cursor = db.execute(
-                f"UPDATE downloads SET status=?,updated_at=? WHERE id=? AND status IN ({allowed})",
+                "UPDATE downloads SET status=?,updated_at=?,"
+                f"start_requested=0 WHERE id=? AND status IN ({allowed})",
                 (status, time.time(), identifier),
             )
             if not cursor.rowcount:
@@ -319,6 +375,7 @@ class QueueManager:
 
     def remove(self, identifier: str) -> None:
         with self._connect() as db:
+            row = db.execute("SELECT * FROM downloads WHERE id=?", (identifier,)).fetchone()
             cursor = db.execute(
                 "DELETE FROM downloads WHERE id=? AND status!='downloading'", (identifier,)
             )
@@ -328,6 +385,8 @@ class QueueManager:
             self._controls.pop(identifier, None)
         with self._headers_lock:
             self._request_headers.pop(identifier, None)
+        if row and row["status"] != "completed" and row["filename_reserved"] and row["filename"]:
+            _remove_partial_files(Path(row["destination"]) / row["filename"])
 
     def _persist_transfer_state(self, identifier: str, state: dict) -> None:
         with self._connect() as db:
@@ -392,15 +451,17 @@ class QueueManager:
         chunk_progress: QueueChunkCallback | None = None,
         *,
         scheduled_only: bool = False,
+        requested_only: bool = False,
     ) -> dict[str, Any] | None:
         with self._connect() as db:
             db.execute("BEGIN IMMEDIATE")
             row = db.execute(
                 """SELECT * FROM downloads
                    WHERE status='queued'
-                     AND ((scheduled_at IS NULL AND ?=0) OR scheduled_at<=?)
+                     AND ((scheduled_at IS NULL AND ?=0 AND (?=0 OR start_requested=1))
+                          OR scheduled_at<=?)
                    ORDER BY priority DESC,created_at LIMIT 1""",
-                (int(scheduled_only), time.time()),
+                (int(scheduled_only), int(requested_only), time.time()),
             ).fetchone()
             if row is None:
                 return None
@@ -408,8 +469,8 @@ class QueueManager:
             task["filename"] = self._reserve_filename(db, task)
             db.execute(
                 """UPDATE downloads SET status='downloading',filename=?,
-                   filename_reserved=1,updated_at=? WHERE id=?""",
-                (task["filename"], time.time(), task["id"]),
+                   filename_reserved=1,owner_pid=?,updated_at=? WHERE id=?""",
+                (task["filename"], os.getpid(), time.time(), task["id"]),
             )
 
         identifier = task["id"]
@@ -477,6 +538,7 @@ class QueueManager:
             if chunk_progress:
                 chunk_progress(identifier, index, status, received, total, speed, verified)
 
+        watcher = asyncio.create_task(self._watch_external_pause(identifier, control))
         try:
             with self._headers_lock:
                 request_headers = dict(self._request_headers.get(identifier, {}))
@@ -626,6 +688,20 @@ class QueueManager:
             with self._control_lock:
                 self._controls.pop(identifier, None)
             raise DownloadFailed({**task, "status": "failed"}, str(exc)) from exc
+        finally:
+            watcher.cancel()
+
+    async def _watch_external_pause(self, identifier: str, control: DownloadControl) -> None:
+        """Honor a pause written by another process, such as `omnipull pause`."""
+        while True:
+            await asyncio.sleep(1)
+            with self._connect() as db:
+                row = db.execute(
+                    "SELECT status FROM downloads WHERE id=?", (identifier,)
+                ).fetchone()
+            if row is None or row["status"] == "paused":
+                control.pause()
+                return
 
     async def run_queue(
         self,
@@ -633,6 +709,7 @@ class QueueManager:
         chunk_progress: QueueChunkCallback | None = None,
         *,
         scheduled_only: bool = False,
+        requested_only: bool = False,
         on_result: Callable[[dict[str, Any]], None] | None = None,
     ) -> list[dict[str, Any]]:
         """Run every ready item; a failed item is reported and does not stop the rest."""
@@ -640,7 +717,8 @@ class QueueManager:
         while True:
             try:
                 result = await self.run_next(
-                    progress, chunk_progress, scheduled_only=scheduled_only
+                    progress, chunk_progress,
+                    scheduled_only=scheduled_only, requested_only=requested_only,
                 )
             except DownloadFailed as exc:
                 result = {**exc.task, "error": str(exc)}
@@ -652,6 +730,29 @@ class QueueManager:
 
     def export_queue(self, path: str | Path) -> None:
         Path(path).write_text(json.dumps(self.list(), indent=2), encoding="utf-8")
+
+
+def _other_process_alive(pid: int) -> bool:
+    if os.name == "nt" or pid <= 0 or pid == os.getpid():
+        return False
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+def _remove_partial_files(target: Path) -> None:
+    """Delete leftovers of an unfinished download, never a finished file."""
+    control = aria2_control_file(target)
+    if control.exists():
+        target.unlink(missing_ok=True)
+        control.unlink(missing_ok=True)
+    for suffix in (".part", ".wget.part"):
+        target.with_name(target.name + suffix).unlink(missing_ok=True)
+    shutil.rmtree(target.with_name(target.name + ".parts"), ignore_errors=True)
 
 
 def _replace_abandoned_aria2_file(wanted: Path, result: Path) -> Path:

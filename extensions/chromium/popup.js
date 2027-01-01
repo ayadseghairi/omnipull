@@ -1,6 +1,42 @@
 "use strict";
 
 const api = globalThis.browser || globalThis.chrome;
+const session = api.storage.session || api.storage.local;
+const arabic = navigator.language.toLowerCase().startsWith("ar");
+const ARABIC = {
+  "Download companion": "رفيق التنزيل",
+  "Link": "الرابط",
+  "Add to queue": "إضافة إلى القائمة",
+  "Send browser downloads to OmniPull": "إرسال تنزيلات المتصفح إلى OmniPull",
+  "Detected media": "الوسائط المكتشفة",
+  "Refresh": "تحديث",
+  "No media streams detected on this tab.": "لم تُكتشف وسائط في هذا التبويب.",
+  "Active queue": "القائمة النشطة",
+  "Queue is empty.": "القائمة فارغة.",
+  "Browser setup": "إعداد المتصفح",
+  "If OmniPull cannot connect, register this extension ID, then restart your browser:":
+    "إذا تعذر الاتصال بـ OmniPull فسجّل معرّف الإضافة ثم أعد تشغيل المتصفح:",
+  "Copy Extension ID": "نسخ معرّف الإضافة",
+  "Native messaging setup is required.": "يلزم إعداد الاتصال بالبرنامج.",
+  "Could not queue link": "تعذرت إضافة الرابط",
+  "Download canceled": "أُلغي التنزيل",
+  "OmniPull was opened": "تم فتح OmniPull",
+  "Confirm the download in OmniPull": "أكّد التنزيل في OmniPull",
+  "Video stream": "بث فيديو",
+  "Queue": "تنزيل",
+  "Extension ID copied.": "نُسخ معرّف الإضافة.",
+  "queued": "في الانتظار", "downloading": "جارٍ التنزيل", "paused": "متوقف مؤقتاً"
+};
+const t = (text) => (arabic && ARABIC[text]) || text;
+if (arabic) {
+  document.documentElement.lang = "ar";
+  document.documentElement.dir = "rtl";
+  const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+  while (walker.nextNode()) {
+    const text = walker.currentNode.nodeValue.trim();
+    if (ARABIC[text]) walker.currentNode.nodeValue = ARABIC[text];
+  }
+}
 const form = document.getElementById("add-form");
 const input = document.getElementById("url");
 const status = document.getElementById("status");
@@ -14,7 +50,7 @@ extensionId.textContent = api.runtime.id;
 registerCommand.textContent = `omnipull --register-browser ${api.runtime.id}`;
 
 function showStatus(message, failed = false) {
-  status.textContent = message;
+  status.textContent = t(message);
   status.classList.toggle("error", failed);
 }
 
@@ -36,16 +72,18 @@ async function send(url, title = "", metadata = {}) {
 function decisionMessage(response) {
   if (response?.status === "confirmation_cancelled") return "Download canceled";
   if (response?.status === "launched") return "OmniPull was opened";
-  return response?.action === "now" ? "Download started in OmniPull" : "Added to OmniPull queue";
+  return "Confirm the download in OmniPull";
 }
 
 async function renderMedia() {
-  const { detectedMedia = [] } = await api.storage.local.get("detectedMedia");
+  const [tab] = await api.tabs.query({ active: true, currentWindow: true });
+  const stored = await session.get("detectedMedia");
+  const detectedMedia = (stored.detectedMedia || []).filter((item) => item.tabId === tab?.id);
   list.replaceChildren();
   if (!detectedMedia.length) {
     const empty = document.createElement("li");
     empty.className = "empty";
-    empty.textContent = "No media streams detected on this tab.";
+    empty.textContent = t("No media streams detected on this tab.");
     list.append(empty);
     return;
   }
@@ -57,13 +95,13 @@ async function renderMedia() {
     const address = document.createElement("span");
     address.className = "media-url";
     address.textContent = media.title
-      ? `${media.title} · ${media.is_manifest ? "Video stream" : media.url}`
+      ? `${media.title} · ${media.is_manifest ? t("Video stream") : media.url}`
       : media.url;
     address.title = media.url;
     const button = document.createElement("button");
     button.className = "queue";
     button.type = "button";
-    button.textContent = "Queue";
+    button.textContent = t("Queue");
     button.addEventListener("click", async () => {
       try {
         const response = await send(media.url, media.title || "", media);
@@ -88,13 +126,13 @@ async function renderQueue() {
     if (!downloads.length) {
       const empty = document.createElement("li");
       empty.className = "empty";
-      empty.textContent = "Queue is empty.";
+      empty.textContent = t("Queue is empty.");
       queueList.append(empty);
       return;
     }
     for (const item of downloads) {
       const row = document.createElement("li");
-      row.textContent = `${item.status}: ${item.title || item.url}`;
+      row.textContent = `${t(item.status)}: ${item.title || item.url}`;
       queueList.append(row);
     }
   } catch (error) {

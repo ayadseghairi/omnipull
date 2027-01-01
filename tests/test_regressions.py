@@ -306,7 +306,7 @@ const api = {
   storage: { local: { get: async () => ({ interceptDownloads: true }), set: async () => {} } },
   runtime: { id: "x", onInstalled: none, onMessage: none,
     sendNativeMessage: (_h, _m, done) => done ? done(reply) : Promise.resolve(reply) },
-  contextMenus: { onClicked: none }, menus: { onClicked: none },
+  contextMenus: { onClicked: none }, tabs: { onRemoved: none },
   webRequest: { onHeadersReceived: none, onCompleted: none },
   downloads: { onCreated: { addListener(f) { created = f; } },
     pause: record("pause"), resume: record("resume"), cancel: record("cancel") }
@@ -325,3 +325,120 @@ created({ id: 1, url: "https://example.org/a.zip", filename: "" })
         capture_output=True, text=True, check=True, timeout=20,
     )
     assert json.loads(output.stdout) == expected
+
+
+def test_start_now_leaves_later_items_waiting(site, manager):
+    later = manager.enqueue(f"{site.url}/later.zip", engine="builtin", priority=9)
+    now = manager.enqueue(f"{site.url}/now.zip", engine="builtin")
+    manager.request_start(now)
+    asyncio.run(manager.run_queue(requested_only=True))
+    assert item(manager, now)["status"] == "completed"
+    assert item(manager, later)["status"] == "queued"
+    manager.request_start()
+    asyncio.run(manager.run_queue(requested_only=True))
+    assert item(manager, later)["status"] == "completed"
+
+
+def test_pause_from_another_process_stops_the_transfer(site, manager):
+    site.delay = 0.3
+    identifier = manager.enqueue(f"{site.url}/file.bin", engine="builtin")
+    other = QueueManager(manager.database, manager.config)
+    start_then(manager, identifier, lambda: other.set_status(identifier, "paused"))
+    assert item(manager, identifier)["status"] == "paused"
+
+
+def test_recovery_ignores_items_of_a_live_process(manager, site):
+    identifier = manager.enqueue(f"{site.url}/file.bin")
+    with manager._connect() as db:
+        db.execute("UPDATE downloads SET status='downloading',owner_pid=?", (os.getppid(),))
+    assert manager.recover_interrupted() == 0
+    with manager._connect() as db:
+        db.execute("UPDATE downloads SET owner_pid=0")
+    assert manager.recover_interrupted() == 1
+    assert item(manager, identifier)["status"] == "queued"
+
+
+def test_import_skips_invalid_lines(manager, site, monkeypatch):
+    def validate(value):
+        if "bad" in value:
+            raise ValueError("not a URL")
+        return value
+
+    monkeypatch.setattr(queue_module, "validate_download_url", validate)
+    rejected = []
+    added = manager.import_urls(
+        ["https://a.example/1.zip", "bad", "# note", "https://a.example/2.zip"], rejected=rejected
+    )
+    assert len(added) == 2
+    assert rejected == [("bad", "not a URL")]
+
+
+def test_removing_an_unfinished_download_keeps_unrelated_files(site, manager, tmp_path):
+    site.delay = 0.1
+    identifier = manager.enqueue(f"{site.url}/file.bin", engine="builtin")
+    start_then(manager, identifier, lambda: manager.set_status(identifier, "paused"))
+    folder = tmp_path / "downloads" / "Documents"
+    (folder / "mine.bin").write_bytes(b"keep")
+    manager.remove(identifier)
+    assert [path.name for path in folder.iterdir()] == ["mine.bin"]
+
+
+def test_timer_triggers_the_installed_service(tmp_path, monkeypatch):
+    from omnipull.cli import main as cli
+    from omnipull.core.i18n import I18nManager
+
+    monkeypatch.setattr(cli.Path, "home", lambda: tmp_path)
+    monkeypatch.setattr(cli.sys, "platform", "linux")
+    monkeypatch.setattr(cli.shutil, "which", lambda name: f"/usr/bin/{name}")
+    monkeypatch.setattr(cli.subprocess, "run", lambda *_a, **_k: None)
+    cli._install_timer(I18nManager())
+    units = tmp_path / ".config/systemd/user"
+    service = next(units.glob("*.service"))
+    assert f"Unit={service.name}" in (units / "omnipull-queue.timer").read_text()
+
+
+def test_extension_scripts_are_identical_for_both_browsers():
+    for name in ("background.js", "content.js", "popup.js", "popup.html", "popup.css"):
+        chromium, firefox = (
+            (PROJECT / "extensions" / browser / name).read_bytes()
+            for browser in ("chromium", "firefox")
+        )
+        assert chromium == firefox, name
+
+
+@pytest.mark.skipif(not shutil.which("node"), reason="node is not installed")
+def test_extension_picks_the_clicked_player(tmp_path):
+    harness = tmp_path / "pick.js"
+    harness.write_text(
+        """
+const fs = require("fs"), vm = require("vm");
+const none = { addListener() {} };
+let listener;
+const now = Date.now(), page = "https://site.example/page";
+const media = (name, frameId, firstFoundAt) => ({ url: `https://cdn.example/${name}.m3u8`,
+  tabId: 7, frameId, firstFoundAt, foundAt: now, is_manifest: true, pageUrl: page });
+const detectedMedia = [media("ad", 0, now - 90000), media("first", 0, now - 60000),
+  media("second", 0, now - 20000), media("framed", 4, now - 1000)];
+const api = { storage: { local: { get: async () => ({}), set: async () => {}, remove() {} },
+    session: { get: async () => ({ detectedMedia }), set: async () => {} } },
+  runtime: { id: "x", onInstalled: none, onMessage: { addListener(f) { listener = f; } } },
+  contextMenus: { onClicked: none }, tabs: { onRemoved: none },
+  webRequest: { onHeadersReceived: none, onCompleted: none }, downloads: { onCreated: none } };
+vm.runInNewContext(fs.readFileSync(process.argv[2], "utf8"),
+  { chrome: api, URL, console, setTimeout, clearTimeout, AbortController });
+const ask = (frameId, loadStartedAt) => new Promise((resolve) => {
+  const kept = listener({ action: "GET_TAB_STREAMS", loadStartedAt },
+    { frameId, tab: { id: 7, url: page, title: "t" } }, resolve);
+  if (kept !== true) resolve({ error: "channel closed" });
+});
+(async () => console.log(JSON.stringify([
+  await ask(0, now - 61000), await ask(0, now - 21000), await ask(4, 0)
+].map((reply) => reply.streams[0].url.split("/").pop()))))();
+""",
+        encoding="utf-8",
+    )
+    output = subprocess.run(
+        ["node", str(harness), str(PROJECT / "extensions/chromium/background.js")],
+        capture_output=True, text=True, check=True, timeout=20,
+    )
+    assert json.loads(output.stdout) == ["first.m3u8", "second.m3u8", "framed.m3u8"]

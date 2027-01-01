@@ -49,12 +49,15 @@ function cleanPageTitle(value) {
   return String(value || "").replace(/\s*-\s*YouTube(?:\s+Music)?\s*$/i, "").trim();
 }
 
+// Session storage is cleared with the browser, so no browsing history stays on disk.
+const session = api.storage.session || api.storage.local;
+
 async function rememberMedia(url, tabId, metadata = {}) {
   if (isNoiseMediaUrl(url, metadata.pageUrl || metadata.referer)) return;
-  const { detectedMedia = [] } = await api.storage.local.get("detectedMedia");
+  const { detectedMedia = [] } = await session.get("detectedMedia");
   const previous = detectedMedia.find((item) => item.url === url) || {};
   const remaining = detectedMedia.filter((item) => item.url !== url);
-  const { tabContexts = {} } = await api.storage.local.get("tabContexts");
+  const { tabContexts = {} } = await session.get("tabContexts");
   const context = tabContexts[String(tabId)] || {};
   const manifest = Boolean(
     metadata.is_manifest || previous.is_manifest || MANIFEST_PATTERN.test(url)
@@ -70,20 +73,21 @@ async function rememberMedia(url, tabId, metadata = {}) {
     pageUrl: metadata.pageUrl || context.pageUrl || metadata.referer || "",
     user_agent: metadata.user_agent || context.user_agent || "",
     is_manifest: manifest,
+    firstFoundAt: previous.tabId === tabId && previous.firstFoundAt || Date.now(),
     foundAt: Date.now()
   });
   remaining.sort((left, right) =>
     Number(Boolean(right.is_manifest)) - Number(Boolean(left.is_manifest))
     || Number(right.foundAt || 0) - Number(left.foundAt || 0)
   );
-  await api.storage.local.set({ detectedMedia: remaining.slice(0, MAX_MEDIA) });
+  await session.set({ detectedMedia: remaining.slice(0, MAX_MEDIA) });
 }
 
 async function rememberPageContext(message, tabId) {
   if (!Number.isInteger(tabId) || tabId < 0 || !/^https?:/i.test(String(message.url || ""))) {
     return;
   }
-  const { tabContexts = {} } = await api.storage.local.get("tabContexts");
+  const { tabContexts = {} } = await session.get("tabContexts");
   tabContexts[String(tabId)] = {
     pageUrl: String(message.url).slice(0, 4096),
     referer: String(message.url).slice(0, 4096),
@@ -91,12 +95,12 @@ async function rememberPageContext(message, tabId) {
     user_agent: String(message.user_agent || "").replace(/[\r\n]/g, "").slice(0, 1024),
     updatedAt: Date.now()
   };
-  await api.storage.local.set({ tabContexts });
+  await session.set({ tabContexts });
 }
 
 async function rememberExtractorPage(url, tabId, title, userAgent = "") {
   if (!isExtractorPage(url)) return;
-  const { detectedMedia = [] } = await api.storage.local.get("detectedMedia");
+  const { detectedMedia = [] } = await session.get("detectedMedia");
   const remaining = detectedMedia.filter(
     (item) => item.tabId !== tabId || !isNoiseMediaUrl(item.url, item.referer)
   );
@@ -107,11 +111,11 @@ async function rememberExtractorPage(url, tabId, title, userAgent = "") {
     referer: url,
     pageUrl: url,
     user_agent: String(userAgent || "").replace(/[\r\n]/g, "").slice(0, 1024),
-    extractorPage: true,
     is_manifest: false,
+    extractorPage: true,
     foundAt: Date.now()
   });
-  await api.storage.local.set({ detectedMedia: remaining.slice(0, MAX_MEDIA) });
+  await session.set({ detectedMedia: remaining.slice(0, MAX_MEDIA) });
 }
 
 function requestNative(message) {
@@ -203,7 +207,7 @@ async function findTabStreams(tabId, pageUrl, manifestsOnly = false) {
   } catch {
     return [];
   }
-  const { detectedMedia = [] } = await api.storage.local.get("detectedMedia");
+  const { detectedMedia = [] } = await session.get("detectedMedia");
   return detectedMedia.filter(
     (item) => {
       if (item.tabId !== tabId || !/^https?:/i.test(item.url)) return false;
@@ -224,15 +228,42 @@ async function findTabStream(tabId, pageUrl) {
   return (await findTabStreams(tabId, pageUrl))[0] || null;
 }
 
+// A page can hold several players. Prefer streams of the clicked player's frame,
+// then the first manifest requested after that player started loading.
+function pickStream(streams, frameId, loadStartedAt) {
+  const sameFrame = streams.filter((item) => item.frameId === frameId);
+  const candidates = sameFrame.length ? sameFrame : streams;
+  if (loadStartedAt) {
+    const after = candidates
+      .filter((item) => item.firstFoundAt >= loadStartedAt - 3000)
+      .sort((left, right) => left.firstFoundAt - right.firstFoundAt);
+    if (after.length) return after[0];
+  }
+  return candidates[0] || null;
+}
+
+api.tabs.onRemoved.addListener(async (tabId) => {
+  const { detectedMedia = [], tabContexts = {} } = await session.get([
+    "detectedMedia", "tabContexts"
+  ]);
+  delete tabContexts[String(tabId)];
+  await session.set({
+    tabContexts,
+    detectedMedia: detectedMedia.filter((item) => item.tabId !== tabId)
+  });
+});
+
 api.runtime.onInstalled.addListener(() => {
-  api.menus.create({
+  // Earlier versions kept visited page addresses on disk.
+  if (api.storage.session) api.storage.local.remove(["detectedMedia", "tabContexts"]);
+  api.contextMenus.create({
     id: "omnipull-download-link",
     title: "Download link with OmniPull",
     contexts: ["link", "video", "audio"]
   });
 });
 
-api.menus.onClicked.addListener(async (info, tab) => {
+api.contextMenus.onClicked.addListener(async (info, tab) => {
   const pageUrl = tab?.url || info.pageUrl || "";
   const extractorPage = isExtractorPage(pageUrl);
   const url = extractorPage ? pageUrl : info.linkUrl || info.srcUrl;
@@ -270,6 +301,7 @@ api.webRequest.onHeadersReceived.addListener(
     const size = Number.parseInt(String(contentLength || ""), 10);
     await rememberMedia(details.url, details.tabId, {
       is_manifest: isManifest,
+      frameId: details.frameId,
       size_bytes: Number.isSafeInteger(size) && size > 0 ? size : 0,
       resumable: /bytes/i.test(String(acceptRanges || ""))
     });
@@ -283,7 +315,10 @@ api.webRequest.onCompleted.addListener(
     const isManifest = MANIFEST_PATTERN.test(details.url);
     if (isNoiseMediaUrl(details.url) || (!isManifest && !MEDIA_PATTERN.test(details.url))) return;
     if (!isManifest && SEGMENT_PATTERN.test(details.url)) return;
-    await rememberMedia(details.url, details.tabId, { is_manifest: isManifest });
+    await rememberMedia(details.url, details.tabId, {
+      is_manifest: isManifest,
+      frameId: details.frameId
+    });
   },
   { urls: ["http://*/*", "https://*/*"] }
 );
@@ -318,21 +353,21 @@ api.downloads.onCreated.addListener(async (item) => {
   }
 });
 
-api.runtime.onMessage.addListener((message, sender) => {
+function handleMessage(message, sender) {
   if (message?.action === "GET_TAB_STREAMS") {
     const pageUrl = sender?.tab?.url || message.pageUrl || "";
-    return findTabStreams(sender?.tab?.id, pageUrl, true).then((streams) => ({
-      ok: true,
-      streams: streams.map((stream) => ({
-        ...stream,
-        title: cleanPageTitle(sender?.tab?.title || stream.title),
-        pageUrl,
-        referer: pageUrl
-      }))
-    }));
-  }
-  if (message?.action === "rememberPageContext") {
-    return rememberPageContext(message, sender?.tab?.id).then(() => ({ ok: true }));
+    return findTabStreams(sender?.tab?.id, pageUrl, true).then((streams) => {
+      const stream = pickStream(streams, sender?.frameId, Number(message.loadStartedAt) || 0);
+      return {
+        ok: true,
+        streams: stream ? [{
+          ...stream,
+          title: cleanPageTitle(sender?.tab?.title || stream.title),
+          pageUrl,
+          referer: pageUrl
+        }] : []
+      };
+    });
   }
   if (message?.action === "rememberExtractorPage") {
     const pageUrl = sender?.tab?.url || message.url;
@@ -342,6 +377,9 @@ api.runtime.onMessage.addListener((message, sender) => {
       sender?.tab?.title || message.title,
       message.user_agent
     ).then(() => ({ ok: true }));
+  }
+  if (message?.action === "rememberPageContext") {
+    return rememberPageContext(message, sender?.tab?.id).then(() => ({ ok: true }));
   }
   if (message?.action === "confirm" && typeof message.url === "string") {
     return (async () => {
@@ -374,4 +412,14 @@ api.runtime.onMessage.addListener((message, sender) => {
     }));
   }
   return undefined;
+}
+
+api.runtime.onMessage.addListener((message, sender, sendResponse) => {
+  const pending = handleMessage(message, sender);
+  if (!pending) return false;
+  // Returning a promise is not supported by every Chromium version.
+  pending.then(sendResponse, (error) => {
+    sendResponse({ ok: false, error: error?.message || String(error) });
+  });
+  return true;
 });

@@ -374,6 +374,7 @@ def test_open_file_double_click_accepts_items_and_model_indexes(monkeypatch):
             list=lambda: [{"id": "download-id", "status": "completed"}]
         ),
         open_selected_file=lambda: opened.append(True),
+        _select_row=lambda row: table.setCurrentCell(row, 0),
     )
 
     OmniPullWindow._open_file_on_double_click(window, item)
@@ -578,14 +579,15 @@ def test_authenticated_wake_and_confirm_probes_dispatch_to_existing_gui(
         thread.join(timeout=2)
 
 
-def test_wake_probe_treats_legacy_omnipull_rpc_as_existing_instance(tmp_path):
+@pytest.mark.parametrize(("status", "existing"), [(404, True), (503, False)])
+def test_wake_probe_distinguishes_old_windows_from_headless_servers(tmp_path, status, existing):
     from omnipull.gui.app import _wake_existing_instance
 
     manager = QueueManager(str(tmp_path / "queue.sqlite3"), AppConfig())
-    server = RPCServer(
-        ("127.0.0.1", 0),
-        create_handler(manager, "legacy-token"),
-    )
+    handler = create_handler(manager, "legacy-token")
+    if status == 404:
+        handler.do_POST = lambda self: self._json(404, {"error": "not found"})
+    server = RPCServer(("127.0.0.1", 0), handler)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     config = AppConfig(
@@ -594,7 +596,7 @@ def test_wake_probe_treats_legacy_omnipull_rpc_as_existing_instance(tmp_path):
         rpc_token="legacy-token",
     )
     try:
-        assert _wake_existing_instance(config)
+        assert _wake_existing_instance(config) is existing
     finally:
         server.shutdown()
         server.server_close()

@@ -1,0 +1,169 @@
+"""Tests against a real, offscreen main window."""
+
+import os
+import time
+
+import pytest
+
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+pytest.importorskip("PySide6.QtWidgets", exc_type=ImportError)
+
+from PySide6.QtCore import QEventLoop, QTimer
+from PySide6.QtWidgets import QApplication, QMenu, QMessageBox, QProgressBar
+
+from omnipull.core import queue_manager as queue_module
+from omnipull.core.config import AppConfig
+from omnipull.core.i18n import I18nManager
+from omnipull.core.queue_manager import QueueManager
+from omnipull.gui import app as app_module
+from omnipull.gui.download_dialog import DownloadConfirmDialog
+from omnipull.gui.theme import APP_STYLESHEET
+
+
+def process(seconds=0.05):
+    loop = QEventLoop()
+    QTimer.singleShot(int(seconds * 1000), loop.quit)
+    loop.exec()
+
+
+@pytest.fixture(params=["ar", "en"])
+def window(request, tmp_path, monkeypatch):
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
+    monkeypatch.setattr(queue_module, "validate_download_url", lambda value: value)
+    monkeypatch.setattr(app_module, "validate_download_url", lambda value: value)
+    application = QApplication.instance() or QApplication([])
+    application.setStyleSheet(APP_STYLESHEET)
+    config = AppConfig(
+        database_path=str(tmp_path / "queue.sqlite3"),
+        download_directory=str(tmp_path), rpc_port=49797, language=request.param,
+    )
+    instance = app_module.OmniPullWindow(config=config, i18n=I18nManager(request.param))
+    instance.show()
+    process()
+    yield instance
+    instance.close()
+
+
+def add_completed(window, name, *, exists=True):
+    identifier = window.manager.enqueue(f"https://example.org/{name}", filename=name)
+    with window.manager._connect() as db:
+        db.execute(
+            "UPDATE downloads SET status='completed',destination=? WHERE id=?",
+            (window.config.download_directory, identifier),
+        )
+    if exists:
+        with open(os.path.join(window.config.download_directory, name), "wb") as output:
+            output.write(b"data")
+    window.refresh()
+    return identifier
+
+
+def test_double_click_opens_the_existing_file(window, monkeypatch):
+    opened = []
+    monkeypatch.setattr(
+        app_module.QDesktopServices, "openUrl", lambda url: opened.append(url.toLocalFile()) or True
+    )
+    add_completed(window, "first.mkv")
+    add_completed(window, "فيديو عربي ؟.mkv")
+    window._open_file_on_double_click(window.download_table.item(1, 0))
+    assert [os.path.basename(path) for path in opened] == ["فيديو عربي ؟.mkv"]
+
+
+def test_right_click_shows_an_enabled_menu(window, monkeypatch):
+    shown = []
+
+    class RecordingMenu(QMenu):
+        def exec(self, *_args):
+            shown.append([action.text() for action in self.actions() if action.isEnabled()])
+
+    monkeypatch.setattr(app_module, "QMenu", RecordingMenu)
+    add_completed(window, "file.zip")
+    cell = window.download_table.visualItemRect(window.download_table.item(0, 0))
+    window.download_table.customContextMenuRequested.emit(cell.center())
+    assert window.i18n.t("context_menu.open_file") in shown[0]
+    assert window.i18n.t("context_menu.redownload") in shown[0]
+
+
+def test_moved_file_offers_to_download_again(window, monkeypatch):
+    identifier = add_completed(window, "gone.zip", exists=False)
+    started = []
+    monkeypatch.setattr(window, "start_queue", lambda: started.append(True))
+
+    class AcceptingBox(QMessageBox):
+        def exec(self):
+            return 0
+
+        def clickedButton(self):
+            return next(
+                button for button in self.buttons()
+                if self.buttonRole(button) == QMessageBox.ButtonRole.AcceptRole
+            )
+
+    monkeypatch.setattr(app_module, "QMessageBox", AcceptingBox)
+    window._open_file_on_double_click(window.download_table.item(0, 0))
+    assert started == [True]
+    item = window.manager.list()[0]
+    assert (item["id"], item["status"], item["start_requested"]) == (identifier, "queued", 1)
+
+
+def test_progress_bar_appears_and_final_state_is_shown(window, monkeypatch):
+    window.manager.enqueue("https://example.org/a.zip")
+    window.refresh()
+    seen = []
+
+    async def run_queue(progress, chunk_progress, on_result, **_options):
+        import asyncio
+
+        item = window.manager.list()[0]
+        for status in ("downloading", "completed"):
+            with window.manager._connect() as db:
+                db.execute("UPDATE downloads SET status=?", (status,))
+            if status == "downloading":
+                progress(item["id"], 10, 100, 5.0)
+                await asyncio.sleep(0.2)
+        on_result({**item, "status": "completed"})
+        return []
+
+    monkeypatch.setattr(window.manager, "run_queue", run_queue)
+    window.start_queue()
+    deadline = time.monotonic() + 3
+    while time.monotonic() < deadline and window.manager.list()[0]["status"] != "completed":
+        process(0.02)
+        seen.append(isinstance(window.download_table.cellWidget(0, 2), QProgressBar))
+    process(0.2)
+    assert any(seen)
+    assert window.download_table.cellWidget(0, 2) is None
+    assert window.download_table.item(0, 2).text() == window.i18n.t("states.completed")
+
+
+def test_changes_from_another_process_appear(window):
+    other = QueueManager(window.manager.database, window.config)
+    other.enqueue("https://example.org/from-cli.zip")
+    window._sync_external_changes()
+    assert window.download_table.rowCount() == 1
+
+
+def test_dialog_suggests_the_matching_category(window, monkeypatch):
+    chosen = {}
+
+    def execute(dialog):
+        chosen[dialog.filename.text()] = (
+            dialog.category.currentData(), dialog.form.isRowVisible(dialog.format_selector),
+        )
+        return 0
+
+    monkeypatch.setattr(DownloadConfirmDialog, "exec", execute)
+    for name in ("a.zip", "song.mp3", "paper.pdf"):
+        window.confirm_download({"url": f"https://example.org/{name}"})
+    assert chosen == {
+        "a.zip": ("Compressed", False), "song.mp3": ("Music", False),
+        "paper.pdf": ("Documents", False),
+    }
+
+
+def test_closing_during_a_download_asks_first(window, monkeypatch):
+    monkeypatch.setattr(window, "_worker_running", lambda: True)
+    monkeypatch.setattr(window, "_confirm_quit", lambda: False)
+    assert window.close() is False
+    assert window.isVisible()
+    monkeypatch.setattr(window, "_worker_running", lambda: False)

@@ -93,7 +93,7 @@ def _install_timer(i18n: I18nManager) -> None:
     timer.write_text(
         "[Unit]\nDescription=Periodically process the OmniPull queue\n\n"
         "[Timer]\nOnBootSec=2min\nOnUnitActiveSec=15min\nPersistent=true\n"
-        "Unit=omnipull-subscriptions.service\n\n[Install]\nWantedBy=timers.target\n",
+        "Unit=omnipull-queue.service\n\n[Install]\nWantedBy=timers.target\n",
         encoding="utf-8",
     )
     subprocess.run(["systemctl", "--user", "daemon-reload"], check=True)
@@ -219,9 +219,14 @@ def main(argv: list[str] | None = None) -> int:
                 print(i18n.t("cli.queued", id=identifier, url=url))
             return 0
         if args.command == "import":
-            identifiers = manager.import_urls(args.file.read_text(encoding="utf-8").splitlines())
+            rejected: list[tuple[str, str]] = []
+            identifiers = manager.import_urls(
+                args.file.read_text(encoding="utf-8").splitlines(), rejected=rejected
+            )
+            for url, error in rejected:
+                print(i18n.t("cli.command_error", error=f"{url}: {error}"), file=sys.stderr)
             print(i18n.t("cli.imported", count=len(identifiers)))
-            return 0
+            return 1 if rejected else 0
         if args.command == "list":
             items = manager.list()
             try:
@@ -251,6 +256,7 @@ def main(argv: list[str] | None = None) -> int:
                 Console().print(table)
             return 0
         if args.command in {"run", "run-once"}:
+            manager.recover_interrupted()
             results = asyncio.run(manager.run_queue() if args.command == "run" else _run_one(manager))
             failed = [item for item in results if item["status"] == "failed"]
             for item in failed:
@@ -275,8 +281,11 @@ def main(argv: list[str] | None = None) -> int:
             return 0
         parser.print_help()
         return 0
+    except KeyboardInterrupt:
+        return 130
     except (ValueError, RuntimeError, OSError, KeyError) as exc:
-        print(i18n.t("cli.command_error", error=exc), file=sys.stderr)
+        message = exc.args[0] if isinstance(exc, KeyError) and exc.args else exc
+        print(i18n.t("cli.command_error", error=message), file=sys.stderr)
         return 1
 
 
