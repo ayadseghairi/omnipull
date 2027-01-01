@@ -89,6 +89,7 @@ def register_browser_hosts(chrome_extension_id: str) -> list[Path]:
     }
     destinations = (
         (config_root / "BraveSoftware/Brave-Browser/NativeMessagingHosts", chromium_manifest),
+        (config_root / "BraveSoftware/Brave-Origin/NativeMessagingHosts", chromium_manifest),
         (config_root / "google-chrome/NativeMessagingHosts", chromium_manifest),
         (config_root / "chromium/NativeMessagingHosts", chromium_manifest),
         (config_root / "microsoft-edge/NativeMessagingHosts", chromium_manifest),
